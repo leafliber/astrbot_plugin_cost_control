@@ -56,6 +56,7 @@ class CommandsMixin:
     query_usage: Any
     query_usage_grouped: Any
     query_usage_cost_rows: Any
+    query_plugin_leaderboard: Any
     query_supplements: Any
     get_budgets: Any
     get_budgets_cost: Any
@@ -76,18 +77,63 @@ class CommandsMixin:
         refresh = str(get_config(getattr(self, "cfg", None), "refresh_time", "00:00"))
         return day_window_start(refresh, datetime.now(UTC), resolve_tz(self.context))
 
+    @staticmethod
+    def _format_plugin_row(item: dict[str, Any], sym: str) -> str:
+        """格式化单条按插件成本与缓存命中率排行行。"""
+        pid = str(item.get("plugin_id") or "<core>")
+        count = int(item.get("count", 0) or 0)
+        err_cnt = int(item.get("error_count", 0) or 0)
+        in_other = int(item.get("token_input_other", 0) or 0)
+        in_cached = int(item.get("token_input_cached", 0) or 0)
+        out_tok = int(item.get("token_output", 0) or 0)
+        hit = float(item.get("cache_hit_rate", 0.0) or 0.0)
+        cost_val = float(item.get("cost", 0.0) or 0.0)
+        err_note = f"（异常{err_cnt}）" if err_cnt > 0 else ""
+        return (
+            f"  · {pid}：{count}次{err_note} / 命中 {hit:.1f}% / "
+            f"输{in_other} 缓{in_cached} 出{out_tok} / {sym}{cost_val:.4f}"
+        )
+
     @_command("cost")
-    async def cmd_cost(self, event: AstrMessageEvent):
-        """``/cost``：查询当前会话今日 token 用量与成本。"""
+    async def cmd_cost(self, event: AstrMessageEvent, scope: str = ""):
+        """``/cost [plugins]``：查询当前会话今日用量与成本，或全局按插件成本与缓存命中排行。"""
         try:
             umo = self._umo(event)
             d_start = self._day_start()
-            usage = await self.query_usage(umo=umo, start=d_start)
             pricing = self.get_pricing()
-            rows = await self.query_usage_cost_rows(pricing, umo=umo, start=d_start)
             main_cur = get_main_currency(getattr(self, "cfg", None))
             rates = get_rates(getattr(self, "cfg", None))
             sym = currency_to_symbol(main_cur)
+
+            mode = str(scope or "").strip().lower()
+            if mode in ("plugins", "plugin", "插件", "leaderboard", "all"):
+                plugin_query = getattr(self, "query_plugin_leaderboard", None)
+                if not callable(plugin_query):
+                    yield event.plain_result("当前运行环境暂不支持按插件维度查询。")
+                    return
+                items = await plugin_query(
+                    pricing,
+                    start=d_start,
+                    main_cur=main_cur,
+                    rates=rates,
+                    limit=15,
+                )
+                if not items:
+                    yield event.plain_result("🏆 今日按插件成本排行（全局）\n暂无用量数据")
+                    return
+                total_calls = sum(int(i.get("count", 0) or 0) for i in items)
+                total_cost = sum(float(i.get("cost", 0.0) or 0.0) for i in items)
+                lines = [
+                    "🏆 今日按插件成本与缓存命中排行（全局）",
+                    f"合计 {total_calls} 次调用，成本 ≈ {sym}{total_cost:.4f}",
+                ]
+                for item in items:
+                    lines.append(self._format_plugin_row(item, sym))
+                yield event.plain_result("\n".join(lines))
+                return
+
+            usage = await self.query_usage(umo=umo, start=d_start)
+            rows = await self.query_usage_cost_rows(pricing, umo=umo, start=d_start)
             by_model: dict[str, dict[str, Any]] = {}
             cost = 0.0
             errors = 0
@@ -120,6 +166,22 @@ class CommandsMixin:
             for name, item in top_models[:5]:
                 suffix = "（部分费用未知）" if item["errors"] else ""
                 lines.append(f"  · {name}：{item['count']}次 / {sym}{item['cost']:.4f}{suffix}")
+            plugin_query = getattr(self, "query_plugin_leaderboard", None)
+            if callable(plugin_query):
+                try:
+                    plugin_items = await plugin_query(
+                        pricing,
+                        start=d_start,
+                        main_cur=main_cur,
+                        rates=rates,
+                        limit=5,
+                    )
+                except Exception:
+                    plugin_items = []
+                if plugin_items:
+                    lines.append("按插件成本与缓存命中（今日全局 Top 5，/cost plugins 查看全部）：")
+                    for p_item in plugin_items:
+                        lines.append(self._format_plugin_row(p_item, sym))
             yield event.plain_result("\n".join(lines))
         except Exception as e:
             yield event.plain_result(f"查询失败：{e}")
@@ -260,6 +322,11 @@ class CommandsMixin:
                         f"  · {m.get('model') or '?'}：{m.get('count', 0)}次 / "
                         f"{sym}{m.get('cost', 0):.4f}"
                     )
+            by_plugin = report.get("cost_by_plugin", []) or []
+            if by_plugin:
+                lines.append("按插件成本与缓存命中（Top 5）：")
+                for p in by_plugin[:5]:
+                    lines.append(self._format_plugin_row(p, sym))
             top = report.get("top_sessions", []) or []
             if top:
                 lines.append("Top 会话（按 token）：")

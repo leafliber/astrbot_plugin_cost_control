@@ -283,6 +283,7 @@ class AnalyticsMixin:
             "usage": {},
             "cost": 0.0,
             "cost_by_model": [],
+            "cost_by_plugin": [],
             "cache_hit_rate": 0.0,
             "cache_samples": 0,
             "avg_injection": 0,
@@ -317,6 +318,21 @@ class AnalyticsMixin:
             sups = await self.query_supplements(start=start, end=now, limit=None)
             agg = _aggregate_supplements(sups, pricing, main_cur, rates)
 
+            cost_by_plugin: list[dict[str, Any]] = []
+            plugin_query = getattr(self, "query_plugin_leaderboard", None)
+            if callable(plugin_query):
+                try:
+                    cost_by_plugin = await plugin_query(
+                        pricing,
+                        start=start,
+                        end=now,
+                        main_cur=main_cur,
+                        rates=rates,
+                        limit=50,
+                    )
+                except Exception:
+                    cost_by_plugin = []
+
             return {
                 "window": window,
                 "start": start.isoformat(),
@@ -324,6 +340,7 @@ class AnalyticsMixin:
                 "usage": usage,
                 "cost": total_cost,
                 "cost_by_model": cost_by_model,
+                "cost_by_plugin": cost_by_plugin,
                 "cache_hit_rate": agg["cache_hit_rate"],
                 "cache_samples": agg["cache_samples"],
                 "avg_injection": agg["avg_injection"],

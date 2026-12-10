@@ -232,6 +232,7 @@ class WebApiMixin:
     get_fallback_providers: Any
     query_usage: Any
     query_usage_grouped: Any
+    query_plugin_leaderboard: Any
     query_supplements: Any
     query_user_token_total: Any
     query_user_cost_total: Any
@@ -281,7 +282,13 @@ class WebApiMixin:
                     f"{prefix}/records/aggregate",
                     self.api_records_aggregate,
                     ["GET"],
-                    "明细二级聚合（按模型/会话）",
+                    "明细二级聚合（按模型/会话/插件）",
+                ),
+                (
+                    f"{prefix}/plugins/leaderboard",
+                    self.api_plugins_leaderboard,
+                    ["GET"],
+                    "按插件维度成本与缓存命中排行榜",
                 ),
                 (f"{prefix}/budgets", self.api_budgets, ["GET"], "预算配置与消耗"),
                 (f"{prefix}/providers", self.api_providers, ["GET"], "可用 Provider 列表"),
@@ -914,7 +921,7 @@ class WebApiMixin:
                     "cost_series": cost_series,
                     "bucket": bucket,
                     "days": days,
-                    "coverage_note": "基于 ProviderStat 全量历史（按 UTC 分桶，展示为本地日）",
+                    "coverage_note": "基于 AstrBot 原生用量表（ChatRequestStat / 历史 ProviderStat，按 UTC 分桶，展示为本地日）",
                 }
             )
         except Exception as e:
@@ -958,15 +965,70 @@ class WebApiMixin:
         except Exception as e:
             return self._err(str(e))
 
-    async def api_records_aggregate(self, **kwargs: Any) -> dict[str, Any]:
-        """``GET /records/aggregate``：按模型 / provider / 会话聚合 ProviderStat 用量。
+    async def api_plugins_leaderboard(self, **kwargs: Any) -> dict[str, Any]:
+        """``GET /plugins/leaderboard``：按 ``plugin_id``（含 ``<core>``）的成本与缓存命中排行榜。
 
-        Query：``by``（model|provider|umo，默认 model）、``umo`` / ``provider`` / ``model``
-        （可选）、``start`` / ``end``（ISO）。返回每组的 token 三类、条数、成本、占比。
+        Query：``window``（daily|weekly|monthly，默认 daily；若显式提供 ``start`` /
+        ``end`` ISO 时间则优先生效）、``umo`` / ``provider`` / ``model``（可选筛选）、
+        ``limit``（默认 50，上限 200）。
+        """
+        try:
+            from .analytics import report_window_start
+            from .config import get_currency_symbol, get_rates
+
+            window = self._param("window", "daily") or "daily"
+            start = self._parse_iso(self._param("start"))
+            end = self._parse_iso(self._param("end"), is_end=True)
+            if start is None and end is None:
+                now = datetime.now(UTC)
+                tz = resolve_tz(self.context)
+                refresh = str(get_config(getattr(self, "cfg", None), "refresh_time", "00:00"))
+                start = report_window_start(window, now, tz, refresh)
+                end = now
+            umo = self._param("umo") or None
+            provider = self._param("provider") or None
+            model = self._param("model") or None
+            try:
+                limit = max(1, min(200, int(self._param("limit", "50"))))
+            except (TypeError, ValueError):
+                limit = 50
+            pricing = self.get_pricing()
+            main_cur = get_currency_symbol(getattr(self, "cfg", None))
+            rates = get_rates(getattr(self, "cfg", None))
+            items = await self.query_plugin_leaderboard(
+                pricing,
+                start=start,
+                end=end,
+                umo=umo,
+                provider=provider,
+                model=model,
+                main_cur=main_cur,
+                rates=rates,
+                limit=limit,
+            )
+            return self._ok(
+                {
+                    "window": window,
+                    "start": start.isoformat() if start is not None else None,
+                    "end": end.isoformat() if end is not None else None,
+                    "total_cost": round(sum(float(i.get("cost", 0) or 0) for i in items), 6),
+                    "total_tokens": sum(int(i.get("tokens", 0) or 0) for i in items),
+                    "total_calls": sum(int(i.get("count", 0) or 0) for i in items),
+                    "items": items,
+                }
+            )
+        except Exception as e:
+            return self._err(str(e))
+
+    async def api_records_aggregate(self, **kwargs: Any) -> dict[str, Any]:
+        """``GET /records/aggregate``：按模型 / provider / 会话 / 插件聚合原生用量。
+
+        Query：``by``（model|provider|umo|plugin，默认 model）、``umo`` / ``provider`` /
+        ``model``（可选）、``start`` / ``end``（ISO）。返回每组的 token 三类、条数、成本、占比。
         """
         try:
             by = self._param("by", "model") or "model"
-            if by not in ("model", "provider", "umo"):
+            if by not in ("model", "provider", "umo", "plugin"):
                 by = "model"
             start = self._parse_iso(self._param("start"))
             end = self._parse_iso(self._param("end"), is_end=True)
@@ -979,6 +1041,28 @@ class WebApiMixin:
             main_cur = get_currency_symbol(getattr(self, "cfg", None))
             rates = get_rates(getattr(self, "cfg", None))
             from .cost import compute_row_cost_in_main
+
+            if by == "plugin":
+                items = await self.query_plugin_leaderboard(
+                    pricing,
+                    start=start,
+                    end=end,
+                    umo=umo,
+                    provider=provider,
+                    model=model,
+                    main_cur=main_cur,
+                    rates=rates,
+                    limit=200,
+                )
+                total_tokens = sum(int(i.get("tokens", 0) or 0) for i in items)
+                groups_out = [{**i, "key": i["plugin_id"]} for i in items]
+                return self._ok(
+                    {
+                        "by": by,
+                        "total_tokens": total_tokens,
+                        "groups": groups_out,
+                    }
+                )
 
             # model / provider 维度：用 (provider_id, provider_model) 底层行精确算成本
             # （按 provider_id 匹配用户定价），再二次聚合到请求维度。会话维度另外

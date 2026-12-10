@@ -29,7 +29,7 @@ const PAGE_SIZE = 50;
 
 export function RecordsView({ refreshNonce }: { refreshNonce: number }) {
   const [filter, setFilter] = useState<RecordsFilter>(DEFAULT_FILTER);
-  const [aggMode, setAggMode] = useState<"model" | "umo">("model");
+  const [aggMode, setAggMode] = useState<"model" | "umo" | "plugin">("model");
   const [page, setPage] = useState(1);
 
   const range = useMemo(
@@ -190,10 +190,11 @@ export function RecordsView({ refreshNonce }: { refreshNonce: number }) {
           <Segmented
             variant="weak"
             value={aggMode}
-            onChange={(v) => setAggMode(v as "model" | "umo")}
+            onChange={(v) => setAggMode(v as "model" | "umo" | "plugin")}
             options={[
               { value: "model", label: "按模型" },
               { value: "umo", label: "按会话" },
+              { value: "plugin", label: "按插件" },
             ]}
           />
         </div>
@@ -207,8 +208,9 @@ export function RecordsView({ refreshNonce }: { refreshNonce: number }) {
           <table>
             <thead>
               <tr>
-                <th>{aggMode === "model" ? "模型" : "会话"}</th>
+                <th>{aggMode === "model" ? "模型" : aggMode === "plugin" ? "插件" : "会话"}</th>
                 <th>调用</th>
+                {aggMode === "plugin" && <th>缓存命中率</th>}
                 <th>token 合计</th>
                 <th>成本</th>
                 <th>token 占比</th>
@@ -220,12 +222,23 @@ export function RecordsView({ refreshNonce }: { refreshNonce: number }) {
                 const costPct = totalCost
                   ? Math.round((g.cost * 1000) / totalCost) / 10
                   : 0;
+                const label =
+                  aggMode === "model"
+                    ? shortModelName(g.key)
+                    : aggMode === "plugin"
+                      ? g.key === "<core>"
+                        ? "核心对话 (<core>)"
+                        : g.key
+                      : shortUmo(g.key);
                 return (
                   <tr key={g.key}>
-                    <td className="mono">
-                      {aggMode === "model" ? shortModelName(g.key) : shortUmo(g.key)}
+                    <td className="mono" title={g.key}>
+                      {label}
                     </td>
                     <td>{fmtNum(g.count)}</td>
+                    {aggMode === "plugin" && (
+                      <td>{(g.cache_hit_rate ?? 0).toFixed(1)}%</td>
+                    )}
                     <td>{fmtNum(g.tokens)}</td>
                     <td>{fmtCost(g.cost)}</td>
                     <td style={{ minWidth: 120 }}>

@@ -15,6 +15,7 @@ import type { ChartColors } from "../hooks/useChartColors";
 import { StatCardGrid } from "../components/StatCardGrid";
 import { DeltaBadge } from "../components/DeltaBadge";
 import { Panel } from "../components/Panel";
+import { ProgressBar } from "../components/ProgressBar";
 import { Loading, ErrorBox, Empty } from "../components/Feedback";
 import { AlertsBar } from "../components/AlertsBar";
 import { AiDiag } from "../components/AiDiag";
@@ -131,6 +132,7 @@ export function OverviewView({
   const byCost = (r?.top_sessions_by_cost || [])
     .slice(0, 8)
     .map((s) => ({ model: shortUmo(s.umo), cost: s.cost || 0 }));
+  const byPlugin = r?.cost_by_plugin || [];
   const series = timeline.data?.series ?? [];
   const costSeries = timeline.data?.cost_series ?? [];
   const alertItems = alerts.data || [];
@@ -205,6 +207,51 @@ export function OverviewView({
           )}
         </Panel>
       </div>
+      <Panel title="按插件成本与缓存命中排行">
+        {byPlugin.length ? (
+          <table>
+            <thead>
+              <tr>
+                <th>插件</th>
+                <th>调用</th>
+                <th>输入(非缓存)</th>
+                <th>缓存命中</th>
+                <th>输出</th>
+                <th>缓存命中率</th>
+                <th>成本</th>
+                <th>费用占比</th>
+              </tr>
+            </thead>
+            <tbody>
+              {byPlugin.map((p) => (
+                <tr key={p.plugin_id}>
+                  <td className="mono" title={p.plugin_id}>
+                    {p.plugin_id === "<core>" ? "核心对话 (<core>)" : p.plugin_id}
+                  </td>
+                  <td>
+                    {fmtNum(p.count)}
+                    {(p.error_count ?? 0) > 0 && (
+                      <span className="muted small">（异常 {fmtNum(p.error_count)}）</span>
+                    )}
+                  </td>
+                  <td>{fmtNum(p.token_input_other)}</td>
+                  <td>{fmtNum(p.token_input_cached)}</td>
+                  <td>{fmtNum(p.token_output)}</td>
+                  <td>{p.cache_hit_rate.toFixed(1)}%</td>
+                  <td>{fmtCost(p.cost)}</td>
+                  <td style={{ minWidth: 120 }}>
+                    <ProgressBar ratio={p.cost_pct} warnAt={25} badAt={50}>
+                      {p.cost_pct}%
+                    </ProgressBar>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : (
+          <Empty text="暂无插件维度数据" />
+        )}
+      </Panel>
     </div>
   );
 }
