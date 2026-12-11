@@ -232,18 +232,40 @@ class ScheduleMixin:
             logger.warning("[cost_control] 定时价格同步失败: %s", e)
 
     async def cleanup_old(self) -> None:
-        """CronJob 回调：按 ``schedule.retain_days`` 清理过期补充记录。"""
+        """CronJob 回调：清理过期补充记录，并执行有界缓存事件压缩维护。"""
         if getattr(self, "_cron_closed", False):
             return
         try:
             sched = get_config(getattr(self, "cfg", None), "schedule", {}) or {}
             days = int(sched.get("retain_days", 0) or 0) if isinstance(sched, dict) else 0
-            if days <= 0:
-                return
-            before = datetime.now(UTC) - timedelta(days=days)
-            n = await self.cleanup_old_supplements(before)
-            if n:
-                logger.info("[cost_control] 清理 %d 条过期补充记录", n)
+            if days > 0:
+                before = datetime.now(UTC) - timedelta(days=days)
+                n = await self.cleanup_old_supplements(before)
+                if n:
+                    logger.info("[cost_control] 清理 %d 条过期补充记录", n)
+            compactor = getattr(self, "compact_legacy_cache_events", None)
+            if callable(compactor):
+                cache_days = (
+                    int(sched.get("cache_events_retain_days", 0) or 0)
+                    if isinstance(sched, dict)
+                    else 0
+                )
+                effective_days = cache_days if cache_days > 0 else (days if days > 0 else None)
+                stats = await compactor(
+                    max_age_days=effective_days,
+                    max_blob_chars=2048,
+                    batch_size=200,
+                    max_rows=2000,
+                    run_analyze=True,
+                    run_vacuum=False,
+                )
+                if stats.get("compacted") or stats.get("deleted"):
+                    logger.info(
+                        "[cost_control] 缓存事件维护完成: deleted=%d compacted=%d saved=%dB",
+                        int(stats.get("deleted", 0)),
+                        int(stats.get("compacted", 0)),
+                        int(stats.get("bytes_saved", 0)),
+                    )
         except Exception as e:
             logger.warning("[cost_control] 历史清理失败: %s", e)
 

@@ -100,6 +100,7 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     "attribution": {
         "enabled": True,
         "sample_rate": 100,
+        "image_token_estimate": 258,
     },
     "schedule": {
         "enable_daily_report": False,

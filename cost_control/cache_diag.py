@@ -31,6 +31,581 @@ from astrbot.api.provider import ProviderRequest
 
 from .config import get_config
 
+MAX_CACHE_EVENT_BLOB_CHARS = 2048
+_TINY_TOOLS_TEXT_CHARS = 512
+_MAX_DIFF_NAMES = 20
+
+_GOOGLE_PROVIDER_HINTS = ("googlegenai", "google_genai", "gemini", "vertex")
+_ANTHROPIC_PROVIDER_HINTS = (
+    "anthropic",
+    "claude",
+    "kimi_code",
+    "minimax_token_plan",
+    "xiaomi_token_plan",
+)
+
+
+def detect_wire_protocol(provider: Any = None, *, provider_type: str | None = None) -> str:
+    """识别 Provider 实际使用的线协议族：``"google"`` / ``"anthropic"`` / ``"openai"``（纯函数）。
+
+    按以下信号综合判定：
+    1. 显式传入的 ``provider_type``；
+    2. ``provider.meta().type`` / ``provider.provider_config["type"]`` / ``provider.type``；
+    3. ``provider`` 类的继承链（MRO），兼容继承自 ``ProviderAnthropic`` 或
+       ``ProviderGoogleGenAI`` 的衍生适配器。
+    默认回退 ``"openai"``。
+    """
+    candidates: list[str] = []
+    if provider_type:
+        candidates.append(str(provider_type))
+    if provider is not None:
+        try:
+            meta_fn = getattr(provider, "meta", None)
+            meta = meta_fn() if callable(meta_fn) else None
+            mt = getattr(meta, "type", None) if meta is not None else None
+            if mt:
+                candidates.append(str(mt))
+        except Exception:
+            pass
+        try:
+            cfg = getattr(provider, "provider_config", None)
+            if isinstance(cfg, dict) and cfg.get("type"):
+                candidates.append(str(cfg["type"]))
+        except Exception:
+            pass
+        try:
+            pt = getattr(provider, "type", None)
+            if isinstance(pt, str) and pt:
+                candidates.append(pt)
+        except Exception:
+            pass
+        try:
+            for cls in type(provider).__mro__:
+                cname = getattr(cls, "__name__", "")
+                if cname and cname not in ("object", "SimpleNamespace", "dict"):
+                    candidates.append(cname)
+        except Exception:
+            pass
+
+    for raw in candidates:
+        lower = raw.strip().lower()
+        if not lower:
+            continue
+        if lower == "google" or any(h in lower for h in _GOOGLE_PROVIDER_HINTS):
+            return "google"
+        if any(h in lower for h in _ANTHROPIC_PROVIDER_HINTS):
+            return "anthropic"
+    return "openai"
+
+
+def extract_tools_wire_schema(func_tool: Any, wire_protocol: str = "openai") -> Any:
+    """按实际线协议提取工具定义 schema 供确定性缓存键哈希（纯函数）。
+
+    - ``"google"``：优先 ``google_schema()`` / ``get_func_desc_google_genai_style()``；
+    - ``"anthropic"``：优先 ``anthropic_schema()`` / ``get_func_desc_anthropic_style()``；
+    - ``"openai"``：优先 ``openai_schema()`` / ``get_func_desc_openai_style()``。
+
+    当 ``func_tool`` 缺少对应方法或抛异常时平滑回退到 ``openai_schema()`` 或原始工具列表，
+    绝不阻断诊断流程。
+    """
+    if func_tool is None:
+        return []
+    proto = (wire_protocol or "openai").strip().lower()
+    if proto == "google":
+        methods = (
+            "google_schema",
+            "get_func_desc_google_genai_style",
+            "openai_schema",
+            "get_func_desc_openai_style",
+        )
+    elif proto == "anthropic":
+        methods = (
+            "anthropic_schema",
+            "get_func_desc_anthropic_style",
+            "openai_schema",
+            "get_func_desc_openai_style",
+        )
+    else:
+        methods = ("openai_schema", "get_func_desc_openai_style")
+
+    for method_name in methods:
+        fn = getattr(func_tool, method_name, None)
+        if callable(fn):
+            try:
+                return fn()
+            except Exception:
+                continue
+
+    return [
+        t
+        if isinstance(t, dict)
+        else {
+            "name": getattr(t, "name", ""),
+            "description": getattr(t, "description", ""),
+            "parameters": getattr(t, "parameters", {}),
+        }
+        for t in (func_tool or [])
+    ]
+
+
+def _json_size(obj: Any) -> int:
+    """计算紧凑 JSON 序列化的最大字节/字符长度（纯函数）。"""
+    if obj is None:
+        return 0
+    try:
+        raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str)
+        return max(len(raw), len(raw.encode("utf-8", errors="ignore")))
+    except Exception:
+        return len(str(obj).encode("utf-8", errors="ignore"))
+
+
+def _truncate_utf8_text(
+    text: str,
+    max_bytes: int,
+    suffix: str = "…(truncated)",
+) -> str:
+    """按 JSON 序列化后的 UTF-8 字节预算二分截断文本，绝不截断半个字符（纯函数）。"""
+    if max_bytes <= 0 or not text:
+        return ""
+    if _json_size(text) <= max_bytes:
+        return text
+    if _json_size(suffix) >= max_bytes:
+        return ""
+    lo, hi = 0, len(text)
+    best = ""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = text[:mid].rstrip() + suffix
+        if _json_size(candidate) <= max_bytes:
+            best = candidate
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def _parse_formatted_tools(tools_text: str) -> list[tuple[str, str]]:
+    """把 ``_format_tools`` 输出解析为 ``[(tool_name, block_text), ...]``（纯函数）。"""
+    if not tools_text:
+        return []
+    lines = tools_text.splitlines()
+    has_bracket_header = any(
+        line.startswith("[") and "]" in line and not line.startswith("  ")
+        for line in lines
+    )
+    if not has_bracket_header:
+        return [(line.strip(), line) for line in lines if line.strip()]
+
+    blocks: list[tuple[str, str]] = []
+    cur_name: str | None = None
+    cur_lines: list[str] = []
+    for line in lines:
+        if line.startswith("[") and "]" in line and not line.startswith("  "):
+            if cur_name is not None:
+                blocks.append((cur_name, "\n".join(cur_lines)))
+            end = line.find("]")
+            cur_name = line[1:end].strip() or line[:end]
+            cur_lines = [line]
+        elif cur_name is not None:
+            cur_lines.append(line)
+        elif line.strip():
+            blocks.append((line.strip(), line))
+    if cur_name is not None:
+        blocks.append((cur_name, "\n".join(cur_lines)))
+    return blocks
+
+
+def _compact_diff_lines(
+    diff_lines: list[dict[str, Any]],
+    *,
+    max_lines: int = 32,
+    max_line_len: int = 160,
+    context_lines: int = 1,
+    max_bytes: int | None = None,
+) -> tuple[list[dict[str, str]], dict[str, int]]:
+    """裁剪行级 diff：优先全保留非上下文变更行及紧邻上下文，不回填大段未变更前缀（纯函数）。
+
+    保留上游 PR #14 的核心保障：变更行优先于上下文行（避免 200+ 行 system prompt
+    尾部插件注入变更被前段稳定上下文挤掉），剩余额度按距离取每个变更点前后各
+    ``context_lines`` 行紧邻上下文，输出维持原文顺序不重排；同时不再机械回填前部
+    大段未变更前缀，并支持 UTF-8 字节预算避免落库载荷膨胀。
+    """
+    normalized: list[dict[str, str]] = []
+    for item in diff_lines or []:
+        if not isinstance(item, dict):
+            continue
+        op = str(item.get("op") or " ")
+        if op not in ("+", "-", " "):
+            op = " "
+        text = str(item.get("text") or "")
+        if len(text) > max_line_len:
+            text = text[:max_line_len] + "…"
+        normalized.append({"op": op, "text": text})
+
+    total = len(normalized)
+    changed_idx = [i for i, d in enumerate(normalized) if d["op"] != " "]
+    added_count = sum(1 for i in changed_idx if normalized[i]["op"] == "+")
+    removed_count = sum(1 for i in changed_idx if normalized[i]["op"] == "-")
+    counts = {
+        "added_lines": added_count,
+        "removed_lines": removed_count,
+        "original_diff_lines": total,
+    }
+    if not changed_idx:
+        return [], counts
+
+    if len(changed_idx) > max_lines:
+        keep = set(changed_idx[:max_lines])
+        omitted_changed = len(changed_idx) - max_lines
+    else:
+        keep = set(changed_idx)
+        omitted_changed = 0
+        if context_lines > 0:
+            offsets = [
+                d
+                for step in range(1, context_lines + 1)
+                for d in (-step, step)
+            ]
+            for i in changed_idx:
+                for delta in offsets:
+                    if len(keep) >= max_lines:
+                        break
+                    j = i + delta
+                    if 0 <= j < total:
+                        keep.add(j)
+
+    out = [normalized[i] for i in sorted(keep)]
+    truncated = omitted_changed > 0
+
+    if max_bytes is not None and max_bytes > 0:
+        notice_reserve = 96
+        budget = max(64, max_bytes - notice_reserve)
+        trimmed: list[dict[str, str]] = []
+        used = 2  # []
+        for entry in out:
+            entry_size = _json_size(entry) + 1
+            if used + entry_size <= budget:
+                trimmed.append(entry)
+                used += entry_size
+            else:
+                if not trimmed and entry["op"] != " ":
+                    shorter = _truncate_utf8_text(
+                        entry["text"], max(24, budget - 28)
+                    )
+                    if shorter:
+                        trimmed.append({"op": entry["op"], "text": shorter})
+                truncated = True
+                break
+        out = trimmed
+
+    if truncated:
+        out.append(
+            {
+                "op": " ",
+                "text": f"…（已截断，共 {len(changed_idx)} 行变更 / {total} 行 diff）",
+            }
+        )
+    return out, counts
+
+
+def build_compact_tools_diff(
+    old_text: str,
+    new_text: str,
+    *,
+    max_blob_chars: int = MAX_CACHE_EVENT_BLOB_CHARS,
+    force_diff: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """为 ``tools_change`` 构建紧凑结构化差异与有界摘录（纯函数）。
+
+    避免把完整工具表直接塞进 ``before`` / ``after``：
+    - 总是产出 ``tools_count``、``tools_chars`` 与 ``tools_diff_summary``
+      （增/删/改工具名、计数与是否仅顺序变化）；
+    - 超小工具文本（非压缩路径且 ``<= 512`` 字符）保留原文兼容前端/单测；
+    - 较大工具列表只保留变更工具块摘录，并严格受 ``max_blob_chars`` 约束。
+    """
+    old_str = str(old_text or "")
+    new_str = str(new_text or "")
+    old_blocks = _parse_formatted_tools(old_str)
+    new_blocks = _parse_formatted_tools(new_str)
+
+    old_order = [name for name, _ in old_blocks]
+    new_order = [name for name, _ in new_blocks]
+    old_map: dict[str, str] = {}
+    for name, block in old_blocks:
+        old_map[name] = f"{old_map[name]}\n{block}" if name in old_map else block
+    new_map: dict[str, str] = {}
+    for name, block in new_blocks:
+        new_map[name] = f"{new_map[name]}\n{block}" if name in new_map else block
+
+    seen_added: set[str] = set()
+    added: list[str] = []
+    for n in new_order:
+        if n not in old_map and n not in seen_added:
+            seen_added.add(n)
+            added.append(n)
+    seen_removed: set[str] = set()
+    removed: list[str] = []
+    for n in old_order:
+        if n not in new_map and n not in seen_removed:
+            seen_removed.add(n)
+            removed.append(n)
+    seen_mod: set[str] = set()
+    modified: list[str] = []
+    for n in new_order:
+        if n in old_map and old_map[n] != new_map[n] and n not in seen_mod:
+            seen_mod.add(n)
+            modified.append(n)
+
+    reordered = not added and not removed and not modified and old_order != new_order
+    summary: dict[str, Any] = {
+        "before_count": len(old_blocks),
+        "after_count": len(new_blocks),
+        "before_chars": len(old_str),
+        "after_chars": len(new_str),
+        "added": added[:_MAX_DIFF_NAMES],
+        "removed": removed[:_MAX_DIFF_NAMES],
+        "modified": modified[:_MAX_DIFF_NAMES],
+        "added_count": len(added),
+        "removed_count": len(removed),
+        "modified_count": len(modified),
+        "reordered": reordered,
+    }
+
+    keep_verbatim = (
+        not force_diff
+        and len(old_str) <= _TINY_TOOLS_TEXT_CHARS
+        and len(new_str) <= _TINY_TOOLS_TEXT_CHARS
+        and _json_size(old_str) <= max(128, max_blob_chars // 2)
+        and _json_size(new_str) <= max(128, max_blob_chars // 2)
+    )
+    if keep_verbatim:
+        before_excerpt = old_str
+        after_excerpt = new_str
+    else:
+        excerpt_budget = max(256, max_blob_chars - 640)
+        if reordered:
+            diverge = 0
+            for idx, (a, b) in enumerate(zip(old_order, new_order)):
+                if a != b:
+                    diverge = idx
+                    break
+            before_excerpt = _truncate_utf8_text(
+                f"# {len(old_blocks)} tools reordered at #{diverge}: "
+                + ", ".join(old_order[diverge : diverge + 8]),
+                excerpt_budget,
+            )
+            after_excerpt = _truncate_utf8_text(
+                f"# {len(new_blocks)} tools reordered at #{diverge}: "
+                + ", ".join(new_order[diverge : diverge + 8]),
+                excerpt_budget,
+            )
+        elif not added and not removed and not modified:
+            before_excerpt = f"# {len(old_blocks)} tools (schema-only change; {len(old_str)} chars)"
+            after_excerpt = f"# {len(new_blocks)} tools (schema-only change; {len(new_str)} chars)"
+        else:
+            b_blocks = [old_map[n] for n in removed + modified if n in old_map]
+            a_blocks = [new_map[n] for n in added + modified if n in new_map]
+            b_header = f"# {len(old_blocks)} tools (-{len(removed)} ~{len(modified)})"
+            a_header = f"# {len(new_blocks)} tools (+{len(added)} ~{len(modified)})"
+            before_excerpt = _truncate_utf8_text(
+                b_header + ("\n" + "\n".join(b_blocks) if b_blocks else ""),
+                excerpt_budget,
+            )
+            after_excerpt = _truncate_utf8_text(
+                a_header + ("\n" + "\n".join(a_blocks) if a_blocks else ""),
+                excerpt_budget,
+            )
+
+    before_extra: dict[str, Any] = {
+        "tools_count": len(old_blocks),
+        "tools_chars": len(old_str),
+        "tools_text": before_excerpt,
+    }
+    after_extra: dict[str, Any] = {
+        "tools_count": len(new_blocks),
+        "tools_chars": len(new_str),
+        "tools_text": after_excerpt,
+        "tools_diff_summary": summary,
+    }
+    return before_extra, after_extra
+
+
+def compact_event_payload(
+    payload: dict[str, Any] | None,
+    *,
+    max_chars: int = MAX_CACHE_EVENT_BLOB_CHARS,
+) -> dict[str, Any] | None:
+    """对单侧 ``before`` / ``after`` dict 施加硬大小上限（纯函数，默认 <= 2048 字节）。"""
+    if payload is None or not isinstance(payload, dict):
+        return payload
+    limit = max(128, int(max_chars or MAX_CACHE_EVENT_BLOB_CHARS))
+    if _json_size(payload) <= limit:
+        return payload
+
+    out: dict[str, Any] = dict(payload)
+
+    # 1. 优先压缩最易膨胀的 tools_text
+    if isinstance(out.get("tools_text"), str):
+        base_size = _json_size({k: v for k, v in out.items() if k != "tools_text"})
+        budget = max(0, limit - base_size - 24)
+        out["tools_text"] = _truncate_utf8_text(out["tools_text"], budget)
+        if _json_size(out) <= limit:
+            return out
+
+    # 2. 压缩 system_diff 行列表
+    if isinstance(out.get("system_diff"), list):
+        base_size = _json_size({k: v for k, v in out.items() if k != "system_diff"})
+        budget = max(64, limit - base_size - 24)
+        trimmed, _ = _compact_diff_lines(
+            out["system_diff"],
+            max_lines=24,
+            max_line_len=140,
+            context_lines=1,
+            max_bytes=budget,
+        )
+        out["system_diff"] = trimmed
+        if _json_size(out) <= limit:
+            return out
+
+    # 3. 缩减 tools_diff_summary 中的名称列表（保留精确计数）
+    if isinstance(out.get("tools_diff_summary"), dict):
+        summary = dict(out["tools_diff_summary"])
+        for list_key in ("added", "removed", "modified"):
+            vals = summary.get(list_key)
+            if isinstance(vals, list) and len(vals) > 5:
+                summary[list_key] = vals[:5]
+        out["tools_diff_summary"] = summary
+        if _json_size(out) <= limit:
+            return out
+
+    # 4. 通用兜底：截断其它非核心大字段，最后只保留核心签名键
+    core_keys = {
+        "history_len",
+        "system_hash",
+        "tools_hash",
+        "contexts_count",
+        "first_diverge_at",
+        "tools_count",
+        "tools_chars",
+        "system_chars",
+        "system_lines",
+        "diff_summary",
+        "tools_diff_summary",
+        "compacted",
+    }
+    for key in list(out.keys()):
+        if key in core_keys:
+            continue
+        val = out[key]
+        if isinstance(val, str):
+            base_size = _json_size({k: v for k, v in out.items() if k != key})
+            out[key] = _truncate_utf8_text(val, max(0, limit - base_size - 24))
+        elif isinstance(val, list):
+            out.pop(key, None)
+        if _json_size(out) <= limit:
+            return out
+
+    if _json_size(out) > limit:
+        minimal_keys = (
+            "history_len",
+            "system_hash",
+            "tools_hash",
+            "contexts_count",
+            "first_diverge_at",
+            "tools_count",
+            "system_chars",
+        )
+        minimal = {k: out[k] for k in minimal_keys if k in out}
+        minimal["compacted"] = True
+        return minimal
+    return out
+
+
+def compact_cache_event_blobs(
+    event_type: str,
+    before: Any,
+    after: Any,
+    *,
+    max_blob_chars: int = MAX_CACHE_EVENT_BLOB_CHARS,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, bool]:
+    """将单条缓存事件的 ``before`` / ``after`` 压缩到 ``max_blob_chars`` 以内（纯函数，幂等）。
+
+    用于两处：
+    - 写入侧兜底防膨胀；
+    - 历史数据压缩（``StoreMixin.compact_legacy_cache_events``）把旧版大体积工具表与
+      未裁剪 system_diff 压缩成紧凑结构化摘要 diff。
+
+    Returns:
+        ``(new_before, new_after, changed)``。若两侧原本就 ``<= max_blob_chars``，
+        原样返回且 ``changed=False``。
+    """
+    limit = max(128, int(max_blob_chars or MAX_CACHE_EVENT_BLOB_CHARS))
+
+    def _parse(val: Any) -> dict[str, Any] | None:
+        if val is None:
+            return None
+        if isinstance(val, dict):
+            return val
+        if isinstance(val, str):
+            try:
+                parsed = json.loads(val)
+                return parsed if isinstance(parsed, dict) else {"value": parsed}
+            except Exception:
+                return {"raw": _truncate_utf8_text(val, max(64, limit - 48))}
+        return {"value": str(val)}
+
+    b_dict = _parse(before)
+    a_dict = _parse(after)
+    if _json_size(b_dict) <= limit and _json_size(a_dict) <= limit:
+        return b_dict, a_dict, False
+
+    if event_type == "tools_change":
+        old_text = str((b_dict or {}).get("tools_text") or "")
+        new_text = str((a_dict or {}).get("tools_text") or "")
+        b_extra, a_extra = build_compact_tools_diff(
+            old_text, new_text, max_blob_chars=limit, force_diff=True
+        )
+        a_extra["tools_diff_summary"]["compacted"] = True
+        new_b = {k: v for k, v in (b_dict or {}).items() if k != "tools_text"}
+        new_b.update(b_extra)
+        new_a = {
+            k: v
+            for k, v in (a_dict or {}).items()
+            if k not in ("tools_text", "tools_diff_summary")
+        }
+        new_a.update(a_extra)
+        return (
+            compact_event_payload(new_b, max_chars=limit),
+            compact_event_payload(new_a, max_chars=limit),
+            True,
+        )
+
+    if event_type == "system_prompt_change":
+        new_b = compact_event_payload(dict(b_dict) if b_dict is not None else None, max_chars=limit)
+        new_a = dict(a_dict) if a_dict is not None else None
+        if new_a is not None and isinstance(new_a.get("system_diff"), list):
+            base_size = _json_size({k: v for k, v in new_a.items() if k != "system_diff"})
+            trimmed, counts = _compact_diff_lines(
+                new_a["system_diff"],
+                max_lines=24,
+                max_line_len=140,
+                context_lines=1,
+                max_bytes=max(128, limit - base_size - 160),
+            )
+            new_a["system_diff"] = trimmed
+            summary = dict(new_a.get("diff_summary") or {})
+            summary.update(counts)
+            summary["compacted"] = True
+            new_a["diff_summary"] = summary
+        new_a = compact_event_payload(new_a, max_chars=limit)
+        return new_b, new_a, True
+
+    return (
+        compact_event_payload(b_dict, max_chars=limit),
+        compact_event_payload(a_dict, max_chars=limit),
+        True,
+    )
+
 
 def _hash_text(s: Any) -> str:
     """对文本取确定性短 hash（md5 前 8 位），用于跨轮对比（纯函数）。"""
@@ -103,22 +678,29 @@ def _summarize(sig: dict[str, Any]) -> dict[str, Any]:
 def _line_diff(
     old: Any,
     new: Any,
-    max_lines: int = 150,
-    max_line_len: int = 200,
+    max_lines: int = 40,
+    max_line_len: int = 160,
+    *,
+    context_lines: int = 2,
+    max_chars: int | None = None,
 ) -> list[dict[str, str]] | None:
-    """对两段文本做行级 diff，返回 git 风格行列表（纯函数）。
+    """对两段文本做行级 diff，返回 git 风格 hunk 行列表（纯函数）。
 
     返回 ``[{"op": "+" | "-" | " ", "text": line}, ...]``：``+`` 新增、``-``
     删除、``" "`` 上下文。任一输入为空、无增删行或出错时返回 ``None``（前端据此
-    不渲染 diff 块）。超过 ``max_lines`` 截断并追加一条提示行，避免落库 payload 失控。
-    单行超过 ``max_line_len`` 截断并追加 ``…``，防止超长行撑破 UI。
+    不渲染 diff 块）。
+
+    优先保住所有非上下文变更行（包括 200+ 行 system prompt 尾部的插件注入变更），
+    并仅保留每个变更点前后 ``context_lines`` 行紧邻上下文（不再从文本头部回填
+    大段未变更前缀），按原文顺序输出。超过 ``max_lines`` 或 ``max_chars`` 时
+    截断并追加一条提示行。
     """
     try:
         o = str(old or "")
         n = str(new or "")
         if not o or not n:
             return None
-        out: list[dict[str, str]] = []
+        raw_out: list[dict[str, str]] = []
         for line in difflib.ndiff(o.splitlines(), n.splitlines()):
             raw = line.rstrip("\n")
             if not raw or raw.startswith("?"):  # ? 是 ndiff 行内提示行，跳过
@@ -128,44 +710,21 @@ def _line_diff(
             if len(text) > max_line_len:
                 text = text[:max_line_len] + "…"
             if op == "+":
-                out.append({"op": "+", "text": text})
+                raw_out.append({"op": "+", "text": text})
             elif op == "-":
-                out.append({"op": "-", "text": text})
+                raw_out.append({"op": "-", "text": text})
             else:
-                out.append({"op": " ", "text": text})
-        if not any(d["op"] != " " for d in out):
+                raw_out.append({"op": " ", "text": text})
+        if not any(d["op"] != " " for d in raw_out):
             return None
-        total = len(out)
-        if total > max_lines:
-            # 截断口径：优先保住**非上下文行**（真正的增删），再用上下文行补足。
-            #
-            # 原实现是 out[:max_lines]，即机械保留前 N 行。而插件注入类改动
-            # 绝大多数发生在 system prompt 的**末尾**（插件 on_llm_request 钩子
-            # 跑在核心人格注入之后，append 必然落在尾部），system prompt 又有
-            # 200+ 行 —— 前 max_lines 行全是稳定上下文，真变更整段被丢掉，
-            # 界面上只剩一句"（已截断，共 N 行 diff）"。
-            #
-            # 现实现：变更行全保留（放不下时按出现顺序取前 max_lines 条），
-            # 剩余额度用于取每个变更点前后各 2 行上下文，仍不够则从头部补。
-            # 输出维持原文顺序，不重排。
-            changed_idx = [i for i, d in enumerate(out) if d["op"] != " "]
-            if len(changed_idx) > max_lines:
-                keep = set(changed_idx[:max_lines])
-            else:
-                keep = set(changed_idx)
-                for i in changed_idx:
-                    for j in (i - 2, i - 1, i + 1, i + 2):
-                        if len(keep) >= max_lines:
-                            break
-                        if 0 <= j < total:
-                            keep.add(j)
-                for i in range(total):
-                    if len(keep) >= max_lines:
-                        break
-                    keep.add(i)
-            out = [out[i] for i in sorted(keep)]
-            out.append({"op": " ", "text": f"…（已截断，共 {total} 行 diff）"})
-        return out
+        compacted, _ = _compact_diff_lines(
+            raw_out,
+            max_lines=max_lines,
+            max_line_len=max_line_len,
+            context_lines=context_lines,
+            max_bytes=max_chars,
+        )
+        return compacted or None
     except Exception:
         return None
 
@@ -233,17 +792,38 @@ def diagnose_changes(
     if on("detect_system_prompt_change"):
         if current.get("system_hash") or last.get("system_hash"):
             if current.get("system_hash") != last.get("system_hash"):
+                old_sys = str(last.get("system_text") or "")
+                new_sys = str(current.get("system_text") or "")
+                ev_before = dict(before)
                 ev_after = dict(after)
-                sd = _line_diff(last.get("system_text"), current.get("system_text"))
+                if old_sys or new_sys:
+                    ev_before["system_chars"] = len(old_sys)
+                    ev_before["system_lines"] = len(old_sys.splitlines()) if old_sys else 0
+                    ev_after["system_chars"] = len(new_sys)
+                    ev_after["system_lines"] = len(new_sys.splitlines()) if new_sys else 0
+                sd = _line_diff(
+                    old_sys,
+                    new_sys,
+                    max_lines=24,
+                    max_line_len=160,
+                    context_lines=2,
+                    max_chars=MAX_CACHE_EVENT_BLOB_CHARS - 512,
+                )
                 if sd is not None:
                     ev_after["system_diff"] = sd
+                    ev_after["diff_summary"] = {
+                        "added_lines": sum(1 for d in sd if d.get("op") == "+"),
+                        "removed_lines": sum(1 for d in sd if d.get("op") == "-"),
+                        "before_chars": len(old_sys),
+                        "after_chars": len(new_sys),
+                    }
                 events.append(
                     {
                         "type": "system_prompt_change",
                         "severity": "high",
                         "detail": "system prompt 内容变化，前缀缓存失效",
-                        "before": before,
-                        "after": ev_after,
+                        "before": compact_event_payload(ev_before),
+                        "after": compact_event_payload(ev_after),
                     }
                 )
 
@@ -251,19 +831,22 @@ def diagnose_changes(
         if current.get("tools_hash") != last.get("tools_hash"):
             # 仅当至少一轮有 tools 才报（避免空对空误报）
             if current.get("tools_hash") or last.get("tools_hash"):
-                # 工具定义变更：直接带 before/after tools_text（_format_tools 产出），
-                # 前端做结构化 before→after 对比展示，不再用 git 风格 +/- diff。
-                ev_before = dict(before)
-                ev_before["tools_text"] = last.get("tools_text", "")
-                ev_after = dict(after)
-                ev_after["tools_text"] = current.get("tools_text", "")
+                # 工具定义变更：存储紧凑结构化差异与有界摘录（<= 2KB），
+                # 避免把超大工具定义全文直接写入 DB。
+                b_extra, a_extra = build_compact_tools_diff(
+                    str(last.get("tools_text") or ""),
+                    str(current.get("tools_text") or ""),
+                    max_blob_chars=MAX_CACHE_EVENT_BLOB_CHARS,
+                )
+                ev_before = {**before, **b_extra}
+                ev_after = {**after, **a_extra}
                 events.append(
                     {
                         "type": "tools_change",
                         "severity": "medium",
                         "detail": "工具定义变化，破坏缓存键",
-                        "before": ev_before,
-                        "after": ev_after,
+                        "before": compact_event_payload(ev_before),
+                        "after": compact_event_payload(ev_after),
                     }
                 )
 
@@ -321,35 +904,50 @@ class CacheDiagMixin:
         except (TypeError, ValueError):
             return 30.0
 
-    def _context_signature(self, req: ProviderRequest) -> dict[str, Any]:
+    def _resolve_diag_provider(self, umo: str, *, event: Any = None) -> Any:
+        """解析本次请求对应的 Provider 对象，供线协议工具 schema 哈希使用。"""
+        ctx = getattr(self, "context", None)
+        getter = getattr(ctx, "get_using_provider", None)
+        if callable(getter):
+            try:
+                return getter(umo)
+            except Exception:
+                return None
+        return None
+
+    def _context_signature(
+        self,
+        req: ProviderRequest,
+        *,
+        provider: Any = None,
+        wire_protocol: str | None = None,
+    ) -> dict[str, Any]:
         """从 req 提取上下文签名（确定性 hash + 历史长度）。
 
+        工具定义按实际线协议（Gemini ``google_schema()`` / Anthropic
+        ``anthropic_schema()`` / OpenAI ``openai_schema()``）提取并哈希，
+        精确捕获各协议下的工具顺序漂移与 schema 变换。
+
         除 hash 外，额外保留 ``system_text`` / ``tools_text`` 原始文本——这两者只进
-        内存 ``_last_ctx[umo]``（供下一轮 :func:`_line_diff` 计算内容 diff），**不**经
-        :func:`_summarize` 落库，避免 DB 行膨胀。``tools_text`` 经 :func:`_format_tools`
-        格式化为每个工具/参数各占一行的可读文本，使 diff 能精确到参数级变更。
+        内存 ``_last_ctx[umo]``（供下一轮计算紧凑 diff），**不**经 :func:`_summarize`
+        全量落库，避免 DB 行膨胀。
         """
         try:
             system = getattr(req, "system_prompt", "") or ""
             func_tool = getattr(req, "func_tool", None)
             contexts = list(getattr(req, "contexts", None) or [])
             contexts_hashes = [_hash_text(m) for m in contexts]
-            # 展示文本会裁切长行且省略 enum/nested schema，不能用作完整缓存键。
-            schema = getattr(func_tool, "openai_schema", None)
-            if callable(schema):
-                tools_signature = schema()
-            else:
-                tools_signature = [
-                    t if isinstance(t, dict) else {
-                        "name": getattr(t, "name", ""),
-                        "description": getattr(t, "description", ""),
-                        "parameters": getattr(t, "parameters", {}),
-                    }
-                    for t in (func_tool or [])
-                ]
+            proto = (
+                wire_protocol.strip().lower()
+                if isinstance(wire_protocol, str) and wire_protocol.strip()
+                else detect_wire_protocol(provider)
+            )
+            # 展示文本会裁切长行且省略 enum/nested schema，必须按实际线协议 schema 哈希。
+            tools_signature = extract_tools_wire_schema(func_tool, proto)
             return {
                 "system_hash": _hash_text(system) if system else "",
                 "tools_hash": _hash_text(tools_signature) if tools_signature else "",
+                "wire_protocol": proto,
                 "contexts_hashes": contexts_hashes,
                 "history_len": len(contexts),
                 "system_text": system,
@@ -359,13 +957,20 @@ class CacheDiagMixin:
             return {
                 "system_hash": "",
                 "tools_hash": "",
+                "wire_protocol": "openai",
                 "contexts_hashes": [],
                 "history_len": 0,
                 "system_text": "",
                 "tools_text": "",
             }
 
-    async def run_cache_diag(self, req: ProviderRequest, umo: str) -> list[dict[str, Any]]:
+    async def run_cache_diag(
+        self,
+        req: ProviderRequest,
+        umo: str,
+        *,
+        event: Any = None,
+    ) -> list[dict[str, Any]]:
         """对比上一轮上下文签名做四类诊断，事件落库。
 
         在 ``on_llm_request_tail`` 调用（此时 req 为最终态）。返回事件列表，同时
@@ -373,7 +978,8 @@ class CacheDiagMixin:
         """
         self.__init_cache_diag__()
         try:
-            current = self._context_signature(req)
+            provider = self._resolve_diag_provider(umo, event=event)
+            current = self._context_signature(req, provider=provider)
             last = self._last_ctx.get(umo, {}) if umo else {}
             events = diagnose_changes(current, last, self._cache_diag_flags()) if last else []
             for ev in events:

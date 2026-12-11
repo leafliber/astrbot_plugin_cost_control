@@ -3,7 +3,13 @@
 在 ``on_llm_response`` 钩子里解析 ``LLMResponse.usage``（``TokenUsage``）与
 ``LLMResponse.raw_completion`` 中的 cache 字段（如 Anthropic 的
 ``cache_creation_input_tokens`` / ``cache_read_input_tokens``），补充原生
-``ProviderStat`` 未记录的信息，交由 ``StoreMixin.save_supplement`` 写入独立库。
+用量表未记录的信息，交由 ``StoreMixin.save_supplement`` 写入独立库。
+
+AstrBot >=4.30 适配：
+- 通过 AstrBot >=4.30 原生 ``ChatRequestStat``（按 ``conversation_id + created_at``
+  加单调游标关联）获取多步 tool-loop 累计用量与自动 fallback 后实际执行的
+  Provider/模型；在 AstrBot <4.30 或无原生表时平滑回退到 ``resp`` /
+  请求尾部快照。
 
 注意：``TokenUsage`` 仅含 ``input_other`` / ``input_cached`` / ``output``，
 ``cache_creation`` 需从 ``raw_completion`` 解析。不同 provider 的 raw 类型不同
@@ -13,15 +19,14 @@ Google GenerateContentResponse），cache 字段命名各异，按 duck-typing �
 
 计费上下文（service_tier / 1h 缓存写标志）一律取**响应侧**：Anthropic
 ``usage.cache_creation.ephemeral_1h_input_tokens`` 与 OpenAI
-``service_tier``。AstrBot 4.25.5 的 ``ProviderRequest`` 没有
-``extra_body`` / ``headers`` 字段，请求侧提取链路是永不触发的死代码，已删除。
+``service_tier``。
 """
 
 from __future__ import annotations
 
 import logging
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -29,6 +34,8 @@ if TYPE_CHECKING:
 
 # 生产环境经 root logger 汇入 astrbot/loguru；测试经 caplog 可捕获。
 logger = logging.getLogger("cost_control.supplement")
+
+_MAX_CORRELATED_CONVERSATIONS = 2048
 
 
 def _field(value: Any, key: str, default: Any = None) -> Any:
@@ -96,12 +103,7 @@ def _normalize_usage(usage: Any, cache_read: int | None) -> tuple[int, int, int]
 
 
 def _safe_sender_id(event: Any) -> str | None:
-    """从 ``AstrMessageEvent`` 读取发送者 user_id（健壮封装，绝不抛异常）。
-
-    AstrBot 4.25.5 暴露 ``event.get_sender_id()``（返回 ``message_obj.sender.user_id``，
-    平台统一处理为 str；不同平台可能是 QQ 号 / 微信 openid / 钉钉 staff_id）。读不到
-    或抛异常一律返回 ``None``（按用户 override 在 user_id 为空时自然不会命中）。
-    """
+    """从 ``AstrMessageEvent`` 读取发送者 user_id（健壮封装，绝不抛异常）。"""
     try:
         fn = getattr(event, "get_sender_id", None)
         if not callable(fn):
@@ -116,12 +118,7 @@ def _safe_sender_id(event: Any) -> str | None:
 
 
 def _read_request_id(event: Any) -> str | None:
-    """读回 ``on_llm_request_head`` 挂到 event 上的用户请求 ID（健壮只读）。
-
-    一次用户请求（pipeline）在 function-calling 多步场景下触发多次 LLM 调用，
-    head 钩子为同一 event 生成一次 ``_cost_control_request_id``。读不到（插件
-    中途加载、event 未经过 head、或 AstrBot 每次 clone 新 event）返回 ``None``。
-    """
+    """读回 ``on_llm_request_head`` 挂到 event 上的用户请求 ID（健壮只读）。"""
     try:
         rid = getattr(event, "_cost_control_request_id", None)
         if rid is None:
@@ -144,9 +141,6 @@ def _extract_billing_context(
     - ``cache_ttl_1h``：Anthropic ``usage.cache_creation.ephemeral_1h_input_tokens
       > 0`` 时置 True（1h 缓存写，2× 价）。
 
-    请求侧（``ProviderRequest.extra_body`` / ``.headers``）在 AstrBot 4.25.5
-    并不存在这两个字段（已核对 ``core/provider/entities.py``），旧版从这里提取
-    的链路是永不触发的死代码，已删除；``expr_eval.param()`` 读取口径不变。
     全异常吞掉返回 ``{}``。
     """
     try:
@@ -172,32 +166,47 @@ def _extract_billing_context(
         return {}
 
 
-def _active_agent_usage(event: Any) -> tuple[int, int, int] | None:
-    """读取同一事件的内部 agent 累计用量；宿主接口不可用时保留响应采样。
+def _extract_provider_id_model(provider: Any) -> tuple[str | None, str | None]:
+    """从 AstrBot Provider 对象提取 ``(provider_id, provider_model)``。
 
-    AstrBot 4.25.5 的 OnLLMResponse 在 agent 结束时仅提供最终一轮响应，
-    累计值保存在活动 runner.stats。该注册表是宿主私有兼容路径，必须验证
-    event 对象身份，不能仅凭 UMO 把并发请求或后续消息的用量归给当前用户。
+    与 AstrBot 核心记录原生统计的口径一致：优先 ``provider_config["id"]``，
+    缺失时回退 ``provider.meta().id``；模型优先 ``provider.get_model()``，
+    缺失时回退 ``provider.meta().model``。
     """
+    if provider is None:
+        return None, None
+    provider_id: str | None = None
+    model: str | None = None
     try:
-        from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
-
-        umo = str(getattr(event, "unified_msg_origin", None) or "")
-        runner = _ACTIVE_AGENT_RUNNERS.get(umo)
-        context = getattr(getattr(runner, "run_context", None), "context", None)
-        if runner is None or getattr(context, "event", None) is not event:
-            return None
-        usage = getattr(getattr(runner, "stats", None), "token_usage", None)
-        if usage is None:
-            return None
-        other = _token_count(_field(usage, "input_other"))
-        cached = _token_count(_field(usage, "input_cached"))
-        output = _token_count(_field(usage, "output"))
-        if other is None or cached is None or output is None:
-            return None
-        return other, cached, output
+        cfg = getattr(provider, "provider_config", None)
+        if isinstance(cfg, dict):
+            pid = cfg.get("id")
+            if pid:
+                provider_id = str(pid).strip() or None
     except Exception:
-        return None
+        pass
+    try:
+        meta_fn = getattr(provider, "meta", None)
+        meta = meta_fn() if callable(meta_fn) else None
+        if meta is not None:
+            if not provider_id:
+                pid = getattr(meta, "id", None)
+                if pid:
+                    provider_id = str(pid).strip() or None
+            meta_model = getattr(meta, "model", None)
+            if meta_model:
+                model = str(meta_model).strip() or None
+    except Exception:
+        pass
+    try:
+        get_model = getattr(provider, "get_model", None)
+        if callable(get_model):
+            gm = get_model()
+            if gm:
+                model = str(gm).strip() or model
+    except Exception:
+        pass
+    return provider_id, model
 
 
 class SupplementMixin:
@@ -205,6 +214,121 @@ class SupplementMixin:
 
     # 由 ``Main`` 宿主提供（Mixin 不定义 ``__init__``）。
     context: Any
+
+    async def _correlate_chat_request_stats(
+        self,
+        *,
+        conversation_id: str | None,
+        started_at: datetime | None,
+        ended_at: datetime,
+    ) -> dict[str, Any] | None:
+        """按 ``conversation_id + created_at`` 关联 AstrBot >=4.30 原生 ``ChatRequestStat``。
+
+        通过官方持久化账本同时获得：
+        1. 多步 function-calling / tool-loop 的完整累计 token 用量；
+        2. 发生自动 fallback 后实际执行成功的最终 ``provider_id`` / ``provider_model``。
+
+        仅关联核心对话行（``plugin_id IS NULL`` 或空白），并按会话维护单调
+        ``last_stat_id`` 游标防止相邻轮次重复计入。宿主无 ``ChatRequestStat``
+        或数据库不可用时静默返回 ``None``。
+        """
+        if not conversation_id:
+            return None
+        try:
+            from sqlalchemy import or_
+            from sqlmodel import func, select
+
+            from .usage_query import (
+                _to_utc_naive,
+                detect_available_stat_tables,
+                flush_chat_usage_writer,
+                resolve_stat_models,
+            )
+
+            chat_model, _ = resolve_stat_models()
+            if chat_model is None:
+                return None
+
+            ctx = getattr(self, "context", None)
+            get_db = getattr(ctx, "get_db", None)
+            if not callable(get_db):
+                return None
+            db = get_db()
+            if db is None or not callable(getattr(db, "get_db", None)):
+                return None
+
+            await flush_chat_usage_writer(db, timeout=0.5)
+
+            watermarks: dict[str, int] = getattr(self, "_last_correlated_stat_ids", None)  # type: ignore[assignment]
+            if watermarks is None:
+                watermarks = {}
+                self._last_correlated_stat_ids = watermarks
+            last_id = watermarks.get(conversation_id)
+
+            end_utc = _to_utc_naive(ended_at + timedelta(seconds=1))
+            if started_at is not None:
+                start_utc = _to_utc_naive(started_at - timedelta(seconds=1))
+            else:
+                start_utc = _to_utc_naive(ended_at - timedelta(seconds=30))
+
+            async with db.get_db() as session:
+                has_chat, _ = await detect_available_stat_tables(
+                    session,
+                    chat_model=chat_model,
+                    provider_model=None,
+                )
+                if not has_chat:
+                    return None
+                stmt = (
+                    select(chat_model)
+                    .where(chat_model.conversation_id == conversation_id)
+                    .where(
+                        or_(
+                            chat_model.plugin_id.is_(None),
+                            func.trim(chat_model.plugin_id) == "",
+                        )
+                    )
+                    .where(chat_model.created_at >= start_utc)
+                    .where(chat_model.created_at <= end_utc)
+                )
+                if last_id is not None:
+                    stmt = stmt.where(chat_model.id > last_id)
+                stmt = stmt.order_by(chat_model.created_at.asc(), chat_model.id.asc())
+                rows = list((await session.execute(stmt)).scalars().all())
+
+            if not rows:
+                return None
+
+            max_id = max(
+                (int(r.id) for r in rows if getattr(r, "id", None) is not None),
+                default=None,
+            )
+            if max_id is not None:
+                if len(watermarks) >= _MAX_CORRELATED_CONVERSATIONS:
+                    watermarks.pop(next(iter(watermarks)))
+                watermarks[conversation_id] = max_id
+
+            total_other = sum(_token_count(getattr(r, "token_input_other", None)) or 0 for r in rows)
+            total_cached = sum(
+                _token_count(getattr(r, "token_input_cached", None)) or 0 for r in rows
+            )
+            total_output = sum(_token_count(getattr(r, "token_output", None)) or 0 for r in rows)
+
+            final_row = next(
+                (r for r in reversed(rows) if getattr(r, "status", None) == "completed"),
+                rows[-1],
+            )
+            final_pid = str(getattr(final_row, "provider_id", "") or "").strip() or None
+            final_model = str(getattr(final_row, "provider_model", "") or "").strip() or None
+            return {
+                "usage": (total_other, total_cached, total_output),
+                "provider_id": final_pid,
+                "provider_model": final_model,
+                "step_count": len(rows),
+                "max_id": max_id,
+            }
+        except Exception:
+            return None
 
     async def collect_response(
         self,
@@ -224,16 +348,27 @@ class SupplementMixin:
         """
         from .cost import TieredExprEvaluationError, compute_cost_with_currency
 
+        created = datetime.now(UTC)
+        umo = self._get_umo(event)
+        conversation_id = self._get_conversation_id(event)
+        started_at = getattr(event, "_cost_control_req_started_at", None)
+
         usage = getattr(resp, "usage", None)
         raw = getattr(resp, "raw_completion", None)
         cache_creation, cache_read, raw_usage, cache_creation_1h = _extract_cache(raw)
         token_input_other, token_input_cached, token_output = _normalize_usage(usage, cache_read)
-        total_usage = _active_agent_usage(event)
+
+        correlated = await self._correlate_chat_request_stats(
+            conversation_id=conversation_id,
+            started_at=started_at,
+            ended_at=created,
+        )
+        total_usage = correlated["usage"] if correlated is not None else None
         response_usage = _normalize_usage(usage, None)
         has_prior_usage = total_usage is not None and sum(total_usage) > sum(response_usage)
         if total_usage is not None and has_prior_usage:
             # 仅补齐最终一轮可以确证的缓存分类差值，不能用最终 raw 的缓存量
-            # 代替整个 agent 的累计缓存命中，也不修改宿主共享的 TokenUsage。
+            # 代替整个多步轮次的累计缓存命中。
             cached_delta = token_input_cached - response_usage[1]
             token_input_other, token_input_cached, token_output = total_usage
             cached_delta = min(max(0, cached_delta), token_input_other)
@@ -241,20 +376,19 @@ class SupplementMixin:
             token_input_cached += cached_delta
             cache_read = token_input_cached
 
-        umo = self._get_umo(event)
-        conversation_id = self._get_conversation_id(event)
-        provider_id, provider_model = await self._get_provider_info(umo, raw, event=event)
+        provider_id, provider_model = await self._get_provider_info(
+            umo, raw, event=event, resp=resp, correlated=correlated
+        )
         response_id = getattr(resp, "id", None) or _field(raw, "id")
         user_id = _safe_sender_id(event)
         request_id = _read_request_id(event)
 
         # 计费上下文（service_tier / 1h 缓存判定），供 per_tier / tiered_expr 求值。
-        # 全部来自响应侧（ProviderRequest 无 extra_body/headers 可提取，见
-        # _extract_billing_context docstring）。
         billing_context = _extract_billing_context(raw, cache_creation_1h)
-        if has_prior_usage:
+        if has_prior_usage and correlated is not None:
             billing_context["collection"] = {
-                "usage_scope": "agent_run",
+                "usage_scope": "chat_request_stats",
+                "step_count": int(correlated.get("step_count", 1) or 1),
                 "raw_usage_scope": "final_response",
                 "cache_creation_scope": "final_response",
             }
@@ -267,7 +401,6 @@ class SupplementMixin:
             cc1h = int(cache_creation or 0)
 
         # 固化原始货币成本金额与符号（展示时按当前汇率换算到主货币）。
-        created = datetime.now(UTC)
         usage_dict = {
             "token_input_other": token_input_other,
             "token_input_cached": token_input_cached,
@@ -329,10 +462,12 @@ class SupplementMixin:
         )
 
     def _get_conversation_id(self, event: Any) -> str | None:
-        # on_llm_response 阶段 event 不直接暴露 conversation_id；留空，
-        # 后续按 umo + created_at 与 ProviderStat 关联。
-        cid = getattr(event, "conversation_id", None)
-        return str(cid) if cid else None
+        cid = (
+            getattr(event, "conversation_id", None)
+            or getattr(event, "_cost_control_conversation_id", None)
+            or getattr(getattr(event, "agent_session", None), "session_id", None)
+        )
+        return str(cid).strip() or None if cid else None
 
     async def _get_provider_info(
         self,
@@ -340,19 +475,51 @@ class SupplementMixin:
         raw: Any,
         *,
         event: Any = None,
+        resp: Any = None,
+        correlated: dict[str, Any] | None = None,
     ) -> tuple[str | None, str | None]:
         captured = getattr(event, "_cost_control_provider", None)
+        captured_pid: str | None = None
+        captured_model: str | None = None
+        if isinstance(captured, tuple) and len(captured) >= 2:
+            captured_pid, captured_model = captured[0], captured[1]
+        req_model = getattr(event, "_cost_control_req_model", None)
+
+        # 1. 优先采纳 AstrBot >=4.30 ChatRequestStat 关联到的最终执行 Provider（捕获自动 fallback）。
+        if isinstance(correlated, dict):
+            corr_pid = correlated.get("provider_id")
+            corr_model = correlated.get("provider_model")
+            if corr_pid:
+                if captured_pid and corr_pid != captured_pid:
+                    # 发生了 fallback：使用实际执行的备用 provider 与其模型，绝不沿用主模型。
+                    return corr_pid, corr_model or _field(raw, "model")
+                return (
+                    corr_pid,
+                    req_model or corr_model or captured_model or _field(raw, "model"),
+                )
+
+        # 2. 若响应对象本身显式携带实际执行 Provider 标识，次优先采纳。
+        if resp is not None:
+            resp_pid = _field(resp, "provider_id")
+            if resp_pid:
+                resp_pid_s = str(resp_pid).strip()
+                if resp_pid_s:
+                    resp_model = _field(resp, "provider_model") or _field(raw, "model")
+                    if not resp_model and captured_pid == resp_pid_s:
+                        resp_model = captured_model
+                    return resp_pid_s, resp_model
+
+        # 3. 回退到请求尾部快照（防等待响应期间会话切换模型导致记错账）。
         if captured is not None:
-            provider_id, model = captured
-            return provider_id, model or _field(raw, "model")
+            return captured_pid, captured_model or _field(raw, "model")
+
+        # 4. 兜底查询当前会话 Provider。
         provider_id: str | None = None
         model: str | None = None
         try:
             prov = self.context.get_using_provider(umo)
             if prov is not None:
-                meta = prov.meta()
-                provider_id = meta.id
-                model = meta.model
+                provider_id, model = _extract_provider_id_model(prov)
         except Exception:
             pass
         if model is None and raw is not None:
@@ -363,26 +530,44 @@ class SupplementMixin:
         return provider_id, model
 
     def record_request_provider(self, event: Any, req: Any) -> None:
-        """在请求尾部固定 Provider/模型，防止等待响应期间切换模型导致记错账。"""
+        """在请求尾部固定初始 Provider/模型与会话标识，防止等待响应期间切换导致记错账。"""
         try:
             prov = self.context.get_using_provider(self._get_umo(event))
-            meta = prov.meta() if prov is not None else None
-            model = getattr(req, "model", None) or getattr(meta, "model", None)
-            event._cost_control_provider = (getattr(meta, "id", None), model)
+            pid, prov_model = _extract_provider_id_model(prov)
+            req_model = getattr(req, "model", None) or None
+            model = req_model or prov_model
+            event._cost_control_provider = (pid, model)
+            event._cost_control_req_model = req_model
         except Exception:
             event._cost_control_provider = None
+            event._cost_control_req_model = None
+        try:
+            conv = getattr(req, "conversation", None)
+            cid = (
+                getattr(conv, "cid", None)
+                or getattr(event, "conversation_id", None)
+                or getattr(getattr(event, "agent_session", None), "session_id", None)
+            )
+            if cid:
+                event._cost_control_conversation_id = str(cid).strip()
+            if not getattr(event, "_cost_control_req_started_at", None):
+                event._cost_control_req_started_at = datetime.now(UTC)
+        except Exception:
+            pass
 
     def ensure_request_id(self, event: Any) -> None:
-        """为一次用户请求（pipeline）生成 request_id 并挂到 event（幂等、绝不抛异常）。
+        """为一次用户请求（pipeline）生成 request_id 并记录起始时间（幂等、绝不抛异常）。
 
         在 ``on_llm_request_head``（最高优先级）调用：若 event 还没有
-        ``_cost_control_request_id`` 则生成 ``cc_<16hex>`` 并 setattr。后续同 event
-        的多次 LLM 调用（function-calling 多步）复用同一值，供 per_request 按请求计数。
-
-        假设：AstrBot pipeline 在一次用户消息内复用同一 event 对象。若实际每次 clone
-        新 event，request_id 退化为每次调用各一个（等同于 per_turn）——降级可接受。
+        ``_cost_control_request_id`` 则生成 ``cc_<16hex>`` 并 setattr，同时记录
+        ``_cost_control_req_started_at`` 供 ``ChatRequestStat`` 轮次关联使用。
         """
         try:
+            if not getattr(event, "_cost_control_req_started_at", None):
+                try:
+                    setattr(event, "_cost_control_req_started_at", datetime.now(UTC))
+                except Exception:
+                    pass
             if getattr(event, "_cost_control_request_id", None):
                 return
             rid = f"cc_{uuid.uuid4().hex[:16]}"

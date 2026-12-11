@@ -191,6 +191,16 @@ class AiDiagMixin:
                     }
                     for m in (report.get("cost_by_model") or [])[:8]
                 ],
+                "cost_by_plugin": [
+                    {
+                        "plugin_id": p.get("plugin_id", "<core>"),
+                        "cost": round(float(p.get("cost", 0) or 0), 4),
+                        "tokens": int(p.get("tokens", 0) or 0),
+                        "count": int(p.get("count", 0) or 0),
+                        "cache_hit_rate": round(float(p.get("cache_hit_rate", 0) or 0), 1),
+                    }
+                    for p in (report.get("cost_by_plugin") or [])[:8]
+                ],
                 "top_sessions_by_cost": [
                     {
                         "umo": s.get("umo", "")[:20],
@@ -493,7 +503,11 @@ class AiDiagMixin:
             avg_inj = ov.get("avg_injection", 0)
             inj_samples = ov.get("injection_samples", 0)
             cost_models = json.dumps(ov.get("cost_by_model", []), ensure_ascii=False)[:600]
+            cost_plugins = json.dumps(ov.get("cost_by_plugin", []), ensure_ascii=False)[:600]
             top_sessions = json.dumps(ov.get("top_sessions_by_cost", []), ensure_ascii=False)[:400]
+            plugin_line = (
+                f"\n按插件成本与缓存命中：{cost_plugins}" if ov.get("cost_by_plugin") else ""
+            )
             sections.append(
                 f"## 成本与用量（{ov.get('window', '近7天')}）\n"
                 f"总成本：{ov.get('cost', 0)}，"
@@ -504,7 +518,7 @@ class AiDiagMixin:
                 f"平均缓存命中率：{hit_rate}%（{cache_samples} 样本）\n"
                 f"平均上下文注入：{avg_inj} token"
                 f"（{inj_samples} 样本）\n"
-                f"按模型成本：{cost_models}\n"
+                f"按模型成本：{cost_models}{plugin_line}\n"
                 f"高成本会话：{top_sessions}"
             )
         else:
