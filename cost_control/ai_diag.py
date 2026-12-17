@@ -17,6 +17,8 @@ import time
 import traceback
 from typing import Any
 
+from .cache_diag import CACHE_DISTORTED_NOTE
+
 
 class AiDiagMixin:
     """AI 智能诊断功能。"""
@@ -180,6 +182,9 @@ class AiDiagMixin:
                 "token_output": int(usage.get("token_output", 0) or 0),
                 "cache_hit_rate": round(float(report.get("cache_hit_rate", 0) or 0), 1),
                 "cache_samples": int(report.get("cache_samples", 0) or 0),
+                "cache_unreported_distorted": int(
+                    report.get("cache_unreported_distorted", 0) or 0
+                ),
                 "avg_injection": int(report.get("avg_injection", 0) or 0),
                 "injection_samples": int(report.get("injection_samples", 0) or 0),
                 "cost_by_model": [
@@ -198,6 +203,11 @@ class AiDiagMixin:
                         "tokens": int(p.get("tokens", 0) or 0),
                         "count": int(p.get("count", 0) or 0),
                         "cache_hit_rate": round(float(p.get("cache_hit_rate", 0) or 0), 1),
+                        **(
+                            {"cache_unreported_distorted": int(p["cache_unreported_distorted"])}
+                            if int(p.get("cache_unreported_distorted", 0) or 0) > 0
+                            else {}
+                        ),
                     }
                     for p in (report.get("cost_by_plugin") or [])[:8]
                 ],
@@ -500,6 +510,12 @@ class AiDiagMixin:
         if "error" not in ov:
             hit_rate = ov.get("cache_hit_rate", 0)
             cache_samples = ov.get("cache_samples", 0)
+            cache_distorted = int(ov.get("cache_unreported_distorted", 0) or 0)
+            cache_distorted_suffix = (
+                f"（另有 {cache_distorted} 条{CACHE_DISTORTED_NOTE}）"
+                if cache_distorted > 0
+                else ""
+            )
             avg_inj = ov.get("avg_injection", 0)
             inj_samples = ov.get("injection_samples", 0)
             cost_models = json.dumps(ov.get("cost_by_model", []), ensure_ascii=False)[:600]
@@ -515,7 +531,7 @@ class AiDiagMixin:
                 f"Token 分布：输入(非缓存) {ov.get('token_input_other', 0)} / "
                 f"缓存命中 {ov.get('token_input_cached', 0)} / "
                 f"输出 {ov.get('token_output', 0)}\n"
-                f"平均缓存命中率：{hit_rate}%（{cache_samples} 样本）\n"
+                f"平均缓存命中率：{hit_rate}%（{cache_samples} 样本）{cache_distorted_suffix}\n"
                 f"平均上下文注入：{avg_inj} token"
                 f"（{inj_samples} 样本）\n"
                 f"按模型成本：{cost_models}{plugin_line}\n"

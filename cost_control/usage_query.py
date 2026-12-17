@@ -23,6 +23,8 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
+from .cache_diag import CACHE_DISTORTED_NOTE, is_cache_metering_distorted
+
 # 时序分桶支持的列白名单（由 ``query_usage_timeseries`` 校验后传入 ``bucketize_rows``）。
 TIMESERIES_BUCKETS = ("day", "hour")
 
@@ -105,19 +107,64 @@ async def detect_available_stat_tables(
         return want_chat, want_provider
 
 
+async def detect_chat_stat_columns(
+    session: Any,
+    chat_model: Any | None,
+) -> set[str]:
+    """检测 ``chat_request_stats`` 表实际存在的列名（兼容未迁移 R7 列的旧库）。"""
+    if chat_model is None:
+        return set()
+    table = getattr(chat_model, "__table__", None)
+    model_cols = {c.name for c in table.columns} if table is not None else set()
+    conn_getter = getattr(session, "connection", None)
+    if not callable(conn_getter):
+        return model_cols
+    try:
+        from sqlalchemy import inspect as sa_inspect
+
+        conn = await conn_getter()
+        table_name = getattr(chat_model, "__tablename__", "chat_request_stats")
+
+        def _cols(sync_conn: Any) -> set[str]:
+            insp = sa_inspect(sync_conn)
+            if not insp.has_table(table_name):
+                return set()
+            return {str(c.get("name") or "") for c in insp.get_columns(table_name)}
+
+        return await conn.run_sync(_cols)
+    except Exception:
+        return model_cols
+
+
 def _build_usage_source(
     *,
     chat_model: Any | None,
     provider_model: Any | None,
     has_chat: bool,
     has_provider: bool,
+    chat_columns: set[str] | None = None,
 ) -> Any | None:
     """构造统一语义的用量查询源（``UNION ALL`` 双表或单表 subquery）。"""
-    from sqlalchemy import String, literal, union_all
+    from sqlalchemy import Float, Integer, String, literal, union_all
     from sqlmodel import func, select
 
     selects: list[Any] = []
     if has_chat and chat_model is not None:
+        avail = (
+            chat_columns
+            if chat_columns is not None
+            else (
+                {c.name for c in chat_model.__table__.columns}
+                if getattr(chat_model, "__table__", None) is not None
+                else set()
+            )
+        )
+
+        def _opt_col(name: str, sa_type: Any) -> Any:
+            if name in avail and hasattr(chat_model, name):
+                return getattr(chat_model, name).label(name)
+            return literal(None, type_=sa_type).label(name)
+
         selects.append(
             select(
                 chat_model.created_at.label("created_at"),
@@ -128,10 +175,14 @@ def _build_usage_source(
                 chat_model.plugin_id.label("plugin_id"),
                 chat_model.status.label("status"),
                 func.coalesce(chat_model.token_input_other, 0).label("token_input_other"),
-                func.coalesce(chat_model.token_input_cached, 0).label("token_input_cached"),
+                chat_model.token_input_cached.label("token_input_cached"),
                 func.coalesce(chat_model.token_output, 0).label("token_output"),
                 chat_model.duration.label("duration"),
                 chat_model.time_to_first_token.label("time_to_first_token"),
+                _opt_col("time_to_first_chunk", Float),
+                _opt_col("usage_source", String),
+                _opt_col("token_output_reported", Integer),
+                _opt_col("token_output_estimated", Integer),
             )
         )
     if has_provider and provider_model is not None:
@@ -145,10 +196,14 @@ def _build_usage_source(
                 literal(None, type_=String).label("plugin_id"),
                 provider_model.status.label("status"),
                 func.coalesce(provider_model.token_input_other, 0).label("token_input_other"),
-                func.coalesce(provider_model.token_input_cached, 0).label("token_input_cached"),
+                provider_model.token_input_cached.label("token_input_cached"),
                 func.coalesce(provider_model.token_output, 0).label("token_output"),
                 (provider_model.end_time - provider_model.start_time).label("duration"),
                 func.nullif(provider_model.time_to_first_token, 0).label("time_to_first_token"),
+                literal(None, type_=Float).label("time_to_first_chunk"),
+                literal(None, type_=String).label("usage_source"),
+                literal(None, type_=Integer).label("token_output_reported"),
+                literal(None, type_=Integer).label("token_output_estimated"),
             )
         )
     if not selects:
@@ -163,6 +218,50 @@ def _plugin_group_expr(cols: Any) -> Any:
     from sqlmodel import func
 
     return func.coalesce(func.nullif(func.trim(cols.plugin_id), ""), CORE_PLUGIN_ID)
+
+
+def _distorted_cache_expr(cols: Any) -> Any:
+    """SQL 层判定行是否属于中转流式未上报真实计量的畸变样本（严格非 NULL 布尔表达式）。"""
+    from sqlalchemy import and_, or_
+    from sqlmodel import func
+
+    is_estimated = func.lower(func.trim(func.coalesce(cols.usage_source, ""))) == "estimated"
+    zero_reported_output = func.coalesce(cols.token_output_reported, -1) == 0
+    zero_or_null_cache = func.coalesce(cols.token_input_cached, 0) == 0
+    is_streaming = or_(
+        cols.time_to_first_chunk.is_not(None),
+        func.coalesce(cols.time_to_first_token, 0) > 0,
+    )
+    has_output_contradiction = or_(
+        func.coalesce(cols.token_output_estimated, 0) > 0,
+        func.coalesce(cols.token_output, 0) > 0,
+    )
+    return or_(
+        and_(is_estimated, zero_or_null_cache),
+        and_(
+            zero_reported_output,
+            zero_or_null_cache,
+            or_(is_streaming, has_output_contradiction),
+        ),
+    )
+
+
+def _cache_columns(cols: Any) -> tuple[Any, Any, Any, Any, Any]:
+    """按有效上报缓存的请求累计分母，剔除未知值与中转流式畸变样本，保留真实上报的零。"""
+    from sqlalchemy import and_, case, func, not_
+
+    distorted = _distorted_cache_expr(cols)
+    valid_known = and_(cols.token_input_cached.is_not(None), not_(distorted))
+    return (
+        func.coalesce(func.sum(case((valid_known, 1), else_=0)), 0),
+        func.coalesce(func.sum(case((valid_known, cols.token_input_other), else_=0)), 0),
+        func.coalesce(
+            func.sum(case((and_(valid_known, cols.token_input_cached == 0), 1), else_=0)),
+            0,
+        ),
+        func.coalesce(func.sum(case((distorted, 1), else_=0)), 0),
+        func.coalesce(func.sum(case((valid_known, cols.token_input_cached), else_=0)), 0),
+    )
 
 
 def _error_count_expr(cols: Any) -> Any:
@@ -347,6 +446,11 @@ def build_plugin_leaderboard_rows(
                 "token_output": 0,
                 "tokens": 0,
                 "cache_hit_rate": 0.0,
+                "cache_samples": 0,
+                "cache_other": 0,
+                "cache_cached": 0,
+                "cache_zero": 0,
+                "cache_unreported_distorted": 0,
                 "cost": 0.0,
                 "pct": 0.0,
                 "cost_pct": 0.0,
@@ -361,6 +465,18 @@ def build_plugin_leaderboard_rows(
         entry["token_input_cached"] += tic
         entry["token_output"] += tout
         entry["tokens"] += tio + tic + tout
+        distorted_row = is_cache_metering_distorted(row)
+        known = row.get("token_input_cached") is not None and not distorted_row
+        count = int(row.get("count") or 0)
+        entry["cache_samples"] += int(row.get("cache_samples", count if known else 0) or 0)
+        entry["cache_other"] += int(row.get("cache_other", tio if known else 0) or 0)
+        entry["cache_cached"] += int(row.get("cache_cached", tic if known else 0) or 0)
+        entry["cache_zero"] += int(
+            row.get("cache_zero", count if known and not tic else 0) or 0
+        )
+        entry["cache_unreported_distorted"] += int(
+            row.get("cache_unreported_distorted", count if distorted_row else 0) or 0
+        )
         try:
             entry["cost"] += compute_row_cost_in_main(row, pricing, main_cur, _rates)
         except Exception:
@@ -370,9 +486,16 @@ def build_plugin_leaderboard_rows(
     total_cost = sum(float(item["cost"]) for item in agg.values())
     out: list[dict[str, Any]] = []
     for item in agg.values():
-        denom = item["token_input_other"] + item["token_input_cached"]
+        cache_cached = item.pop("cache_cached")
+        denom = item.pop("cache_other") + cache_cached
+        item["cache_unknown"] = max(
+            0, item["count"] - item["cache_samples"] - item["cache_unreported_distorted"]
+        )
         item["cache_hit_rate"] = (
-            round(item["token_input_cached"] * 100.0 / denom, 1) if denom > 0 else 0.0
+            round(cache_cached * 100.0 / denom, 1) if denom > 0 else 0.0
+        )
+        item["cache_unreported_distorted_note"] = (
+            CACHE_DISTORTED_NOTE if item["cache_unreported_distorted"] > 0 else ""
         )
         item["cost"] = round(float(item["cost"]), 6)
         item["pct"] = round(item["tokens"] * 100.0 / total_tokens, 1) if total_tokens > 0 else 0.0
@@ -401,11 +524,17 @@ class UsageQueryMixin:
             chat_model=chat_model,
             provider_model=provider_model,
         )
+        chat_columns = (
+            await detect_chat_stat_columns(session, chat_model)
+            if has_chat and chat_model is not None
+            else None
+        )
         return _build_usage_source(
             chat_model=chat_model,
             provider_model=provider_model,
             has_chat=has_chat,
             has_provider=has_provider,
+            chat_columns=chat_columns,
         )
 
     async def query_usage(
@@ -596,6 +725,7 @@ class UsageQueryMixin:
                         func.coalesce(func.sum(cols.token_output), 0),
                         func.count(),
                         err_col,
+                        *_cache_columns(cols),
                     ).group_by(plugin_col, cols.provider_id, cols.provider_model)
                 elif by == "provider_model":
                     stmt = select(  # type: ignore[call-overload]
@@ -658,6 +788,11 @@ class UsageQueryMixin:
                             "token_output": int(r[5] or 0),
                             "count": int(r[6] or 0),
                             "error_count": int(r[7] or 0),
+                            "cache_samples": int(r[8] or 0),
+                            "cache_other": int(r[9] or 0),
+                            "cache_zero": int(r[10] or 0),
+                            "cache_unreported_distorted": int(r[11] or 0),
+                            "cache_cached": int(r[12] or 0),
                         }
                     )
                 elif by == "provider_model":
@@ -772,6 +907,7 @@ class UsageQueryMixin:
                         func.count(),
                         plugin_col,
                         err_col,
+                        *_cache_columns(cols),
                     ).group_by(pricing_bucket, plugin_col, cols.provider_id, cols.provider_model)
                 else:
                     stmt = select(  # type: ignore[call-overload]
@@ -816,6 +952,11 @@ class UsageQueryMixin:
                 if group_by_plugin:
                     item["plugin_id"] = normalize_plugin_id(row[7])
                     item["error_count"] = int(row[8] or 0)
+                    item["cache_samples"] = int(row[9] or 0)
+                    item["cache_other"] = int(row[10] or 0)
+                    item["cache_zero"] = int(row[11] or 0)
+                    item["cache_unreported_distorted"] = int(row[12] or 0)
+                    item["cache_cached"] = int(row[13] or 0)
                 out.append(item)
             return await self._expand_nonlinear_cost_rows(
                 pricing,
@@ -1211,6 +1352,13 @@ class UsageQueryMixin:
             }
             if group_by_plugin:
                 row["plugin_id"] = normalize_plugin_id(detail["plugin_id"])
+                distorted = is_cache_metering_distorted(detail)
+                valid_known = detail["token_input_cached"] is not None and not distorted
+                row["cache_samples"] = int(valid_known)
+                row["cache_other"] = row["token_input_other"] if valid_known else 0
+                row["cache_cached"] = row["token_input_cached"] if valid_known else 0
+                row["cache_zero"] = int(valid_known and detail["token_input_cached"] == 0)
+                row["cache_unreported_distorted"] = int(distorted)
                 status = str(detail["status"] or "")
                 row["error_count"] = 1 if (status and status != "completed") else 0
             if bucket is not None:

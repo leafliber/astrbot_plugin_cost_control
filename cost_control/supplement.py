@@ -29,6 +29,8 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from .cache_diag import is_cache_metering_distorted
+
 if TYPE_CHECKING:
     from astrbot.api.event import AstrMessageEvent
 
@@ -235,12 +237,13 @@ class SupplementMixin:
         if not conversation_id:
             return None
         try:
-            from sqlalchemy import or_
+            from sqlalchemy import Float, Integer, String, literal, or_
             from sqlmodel import func, select
 
             from .usage_query import (
                 _to_utc_naive,
                 detect_available_stat_tables,
+                detect_chat_stat_columns,
                 flush_chat_usage_writer,
                 resolve_stat_models,
             )
@@ -279,8 +282,42 @@ class SupplementMixin:
                 )
                 if not has_chat:
                     return None
+                chat_columns = await detect_chat_stat_columns(session, chat_model)
+                required_cols = (
+                    "id",
+                    "created_at",
+                    "status",
+                    "provider_id",
+                    "provider_model",
+                    "conversation_id",
+                    "plugin_id",
+                    "token_input_other",
+                    "token_input_cached",
+                    "token_output",
+                )
+                if not chat_columns or any(col not in chat_columns for col in required_cols):
+                    return None
+
+                def _opt_col(name: str, sa_type: Any) -> Any:
+                    if name in chat_columns and hasattr(chat_model, name):
+                        return getattr(chat_model, name).label(name)
+                    return literal(None, type_=sa_type).label(name)
+
                 stmt = (
-                    select(chat_model)
+                    select(
+                        chat_model.id.label("id"),
+                        chat_model.status.label("status"),
+                        chat_model.provider_id.label("provider_id"),
+                        chat_model.provider_model.label("provider_model"),
+                        chat_model.token_input_other.label("token_input_other"),
+                        chat_model.token_input_cached.label("token_input_cached"),
+                        chat_model.token_output.label("token_output"),
+                        _opt_col("time_to_first_token", Float),
+                        _opt_col("time_to_first_chunk", Float),
+                        _opt_col("usage_source", String),
+                        _opt_col("token_output_reported", Integer),
+                        _opt_col("token_output_estimated", Integer),
+                    )
                     .where(chat_model.conversation_id == conversation_id)
                     .where(
                         or_(
@@ -294,13 +331,13 @@ class SupplementMixin:
                 if last_id is not None:
                     stmt = stmt.where(chat_model.id > last_id)
                 stmt = stmt.order_by(chat_model.created_at.asc(), chat_model.id.asc())
-                rows = list((await session.execute(stmt)).scalars().all())
+                rows = list((await session.execute(stmt)).mappings().all())
 
             if not rows:
                 return None
 
             max_id = max(
-                (int(r.id) for r in rows if getattr(r, "id", None) is not None),
+                (int(r["id"]) for r in rows if r.get("id") is not None),
                 default=None,
             )
             if max_id is not None:
@@ -308,22 +345,58 @@ class SupplementMixin:
                     watermarks.pop(next(iter(watermarks)))
                 watermarks[conversation_id] = max_id
 
-            total_other = sum(_token_count(getattr(r, "token_input_other", None)) or 0 for r in rows)
-            total_cached = sum(
-                _token_count(getattr(r, "token_input_cached", None)) or 0 for r in rows
-            )
-            total_output = sum(_token_count(getattr(r, "token_output", None)) or 0 for r in rows)
+            total_other = sum(_token_count(r.get("token_input_other")) or 0 for r in rows)
+            total_cached = sum(_token_count(r.get("token_input_cached")) or 0 for r in rows)
+            total_output = sum(_token_count(r.get("token_output")) or 0 for r in rows)
 
             final_row = next(
-                (r for r in reversed(rows) if getattr(r, "status", None) == "completed"),
+                (r for r in reversed(rows) if r.get("status") == "completed"),
                 rows[-1],
             )
-            final_pid = str(getattr(final_row, "provider_id", "") or "").strip() or None
-            final_model = str(getattr(final_row, "provider_model", "") or "").strip() or None
+            final_pid = str(final_row.get("provider_id") or "").strip() or None
+            final_model = str(final_row.get("provider_model") or "").strip() or None
+
+            step_sources = [
+                str(r.get("usage_source") or "").strip().lower()
+                for r in rows
+                if r.get("usage_source")
+            ]
+            usage_source: str | None = None
+            if "estimated" in step_sources:
+                usage_source = "estimated"
+            elif step_sources:
+                usage_source = step_sources[-1]
+            streaming = any(
+                r.get("time_to_first_chunk") is not None
+                or (
+                    r.get("time_to_first_token") is not None
+                    and float(r["time_to_first_token"]) > 0
+                )
+                for r in rows
+            )
+            rep_outputs = [
+                v
+                for v in (_token_count(r.get("token_output_reported")) for r in rows)
+                if v is not None
+            ]
+            est_outputs = [
+                v
+                for v in (_token_count(r.get("token_output_estimated")) for r in rows)
+                if v is not None
+            ]
+            distorted = any(is_cache_metering_distorted(r) for r in rows)
             return {
                 "usage": (total_other, total_cached, total_output),
                 "provider_id": final_pid,
                 "provider_model": final_model,
+                "cache_known": (
+                    all(r.get("token_input_cached") is not None for r in rows) and not distorted
+                ),
+                "cache_metering_distorted": distorted,
+                "usage_source": usage_source,
+                "streaming": streaming,
+                "token_output_reported": sum(rep_outputs) if rep_outputs else None,
+                "token_output_estimated": sum(est_outputs) if est_outputs else None,
                 "step_count": len(rows),
                 "max_id": max_id,
             }
@@ -358,6 +431,11 @@ class SupplementMixin:
         cache_creation, cache_read, raw_usage, cache_creation_1h = _extract_cache(raw)
         token_input_other, token_input_cached, token_output = _normalize_usage(usage, cache_read)
 
+        if cache_read is None:
+            cache_read = _token_count(_field(usage, "reported_cached"))
+            if cache_read is None and token_input_cached > 0:
+                cache_read = token_input_cached
+
         correlated = await self._correlate_chat_request_stats(
             conversation_id=conversation_id,
             started_at=started_at,
@@ -383,8 +461,62 @@ class SupplementMixin:
         user_id = _safe_sender_id(event)
         request_id = _read_request_id(event)
 
-        # 计费上下文（service_tier / 1h 缓存判定），供 per_tier / tiered_expr 求值。
+        # 计费上下文（service_tier / 1h 缓存判定 / 计量质量标记），供计费与缓存诊断使用。
+        resp_usage_source = str(_field(usage, "source") or "").strip().lower() or None
+        corr_usage_source = (
+            str(correlated.get("usage_source") or "").strip().lower() or None
+            if isinstance(correlated, dict)
+            else None
+        )
+        if "estimated" in (resp_usage_source, corr_usage_source):
+            usage_source: str | None = "estimated"
+        else:
+            usage_source = corr_usage_source or resp_usage_source
+
+        resp_reported_output = _token_count(_field(usage, "reported_output"))
+        resp_estimated_output = _token_count(_field(usage, "estimated_output"))
+        corr_reported_output = (
+            correlated.get("token_output_reported") if isinstance(correlated, dict) else None
+        )
+        corr_estimated_output = (
+            correlated.get("token_output_estimated") if isinstance(correlated, dict) else None
+        )
+        token_output_reported = (
+            corr_reported_output if corr_reported_output is not None else resp_reported_output
+        )
+        token_output_estimated = (
+            corr_estimated_output if corr_estimated_output is not None else resp_estimated_output
+        )
+        is_streaming = bool(correlated.get("streaming")) if isinstance(correlated, dict) else False
+        metering_distorted = bool(
+            (isinstance(correlated, dict) and correlated.get("cache_metering_distorted"))
+            or is_cache_metering_distorted(
+                {
+                    "usage_source": usage_source,
+                    "cache_read": cache_read,
+                    "token_input_cached": token_input_cached,
+                    "token_output": token_output,
+                    "token_output_reported": token_output_reported,
+                    "token_output_estimated": token_output_estimated,
+                    "streaming": is_streaming,
+                    "raw_usage": raw_usage,
+                }
+            )
+        )
+
         billing_context = _extract_billing_context(raw, cache_creation_1h)
+        billing_context["cache_reported"] = (cache_read is not None) and not metering_distorted
+        if usage_source and usage_source != "unknown":
+            billing_context["usage_source"] = usage_source
+        if metering_distorted:
+            billing_context["cache_metering_distorted"] = True
+            billing_context["cache_metering_reason"] = "relay_unreported"
+            if is_streaming:
+                billing_context["streaming"] = True
+            if token_output_reported is not None:
+                billing_context["token_output_reported"] = token_output_reported
+            if token_output_estimated is not None:
+                billing_context["token_output_estimated"] = token_output_estimated
         if has_prior_usage and correlated is not None:
             billing_context["collection"] = {
                 "usage_scope": "chat_request_stats",

@@ -37,6 +37,11 @@ from typing import Any
 
 from .attributor import ESTIMATION_NOTE
 from .budget import resolve_tz
+from .cache_diag import (
+    CACHE_DISTORTED_NOTE,
+    is_cache_metering_distorted,
+    summarize_cache_samples,
+)
 from .config import (
     CONFIG_DEFAULTS,
     coerce_to_default_type,
@@ -497,6 +502,10 @@ class WebApiMixin:
                 cost = None
                 cost_error = str(e)
 
+        bc = getattr(s, "billing_context", None)
+        bc = bc if isinstance(bc, dict) else {}
+        usage_source = getattr(s, "usage_source", None) or bc.get("usage_source")
+
         return {
             "umo": getattr(s, "umo", "") or "",
             "provider_id": getattr(s, "provider_id", "") or "",
@@ -507,6 +516,8 @@ class WebApiMixin:
             "token_output": token_output,
             "cache_creation": cache_creation,
             "cache_read": getattr(s, "cache_read", None),
+            "usage_source": usage_source,
+            "cache_metering_distorted": is_cache_metering_distorted(s),
             "injection_total": getattr(s, "injection_total", None),
             "attribution": getattr(s, "attribution", None),
             "cost": cost,
@@ -608,29 +619,23 @@ class WebApiMixin:
             from datetime import UTC, datetime
 
             from .analytics import report_window_start
-            from .cache_diag import hit_rate
 
             now = datetime.now(UTC)
             tz = resolve_tz(self.context)
             refresh = str(get_config(getattr(self, "cfg", None), "refresh_time", "00:00"))
             start = report_window_start(window, now, tz, refresh)
             sups = await self.query_supplements(start=start, limit=5000)
-            rates: list[float] = []
-            for s in sups:
-                cache_read = getattr(s, "cache_read", None)
-                if cache_read is None:
-                    cache_read = getattr(s, "token_input_cached", None)
-                rate = hit_rate(
-                    cache_read,
-                    getattr(s, "token_input_other", None),
-                    getattr(s, "cache_creation", None),
-                )
-                if rate >= 0:
-                    rates.append(rate)
-            samples = len(rates)
-            avg = round(sum(rates) / samples, 1) if samples else 0.0
-            # 样本>=5 且命中率<30% 才告警，避免小样本噪音
+            cache_summary = summarize_cache_samples(sups)
+            samples = cache_summary["cache_samples"]
+            avg = cache_summary["cache_hit_rate"]
+            distorted = cache_summary["cache_unreported_distorted"]
+            # 有效样本>=5 且命中率<30% 才告警；中转流式未上报真实计量的畸变样本已豁免。
             if samples >= 5 and avg < 30:
+                exempt_note = (
+                    f" 另已豁免 {distorted} 条{CACHE_DISTORTED_NOTE}。"
+                    if distorted > 0
+                    else ""
+                )
                 alerts.append(
                     {
                         "level": "warn",
@@ -640,6 +645,7 @@ class WebApiMixin:
                             f"当前窗口平均缓存命中率 {avg}%（{samples} 样本）。"
                             "缓存命中单价仅为非缓存的 1/10，提升命中率可显著降低成本。"
                             "排查 system prompt 稳定性、上下文重置、工具定义频繁变化。"
+                            f"{exempt_note}"
                         ),
                         "tab": "cache",
                     }
@@ -1607,26 +1613,19 @@ class WebApiMixin:
             refresh = str(get_config(getattr(self, "cfg", None), "refresh_time", "00:00"))
             start = report_window_start(window, now, tz, refresh)
             sups = await self.query_supplements(start=start, limit=limit)
-            from .cache_diag import hit_rate
-
-            rates: list[float] = []
-            for s in sups:
-                cache_read = getattr(s, "cache_read", None)
-                if cache_read is None:
-                    cache_read = getattr(s, "token_input_cached", None)
-                rate = hit_rate(
-                    cache_read,
-                    getattr(s, "token_input_other", None),
-                    getattr(s, "cache_creation", None),
-                )
-                if rate >= 0:
-                    rates.append(rate)
+            cache_summary = summarize_cache_samples(sups)
             # 窗口总量走 SQL 全量聚合（supplements 只取了最近 limit 条样本，
-            # 直接求和会把窗口总量截断成样本总量）；命中率仍基于样本计算。
+            # 直接求和会把窗口总量截断成样本总量）；命中率仍基于有效样本计算。
             total_input_other, total_input_cached, total_output = (
                 await self.sum_supplement_tokens(start=start)
             )
-            avg = round(sum(rates) / len(rates), 1) if rates else 0.0
+            avg = cache_summary["cache_hit_rate"]
+            distorted = cache_summary["cache_unreported_distorted"]
+            cache_note = (
+                f"{CACHE_NOTE} 另有 {distorted} 条{CACHE_DISTORTED_NOTE}。"
+                if distorted > 0
+                else CACHE_NOTE
+            )
 
             events: list[dict[str, Any]] = []
             try:
@@ -1649,13 +1648,19 @@ class WebApiMixin:
             return self._ok(
                 {
                     "cache_hit_rate": avg,
-                    "samples": len(rates),
+                    "samples": cache_summary["cache_samples"],
+                    "cache_zero": cache_summary["cache_zero"],
+                    "cache_unreported_distorted": distorted,
+                    "cache_unknown": cache_summary["cache_unknown"],
+                    "cache_unreported_distorted_note": (
+                        CACHE_DISTORTED_NOTE if distorted > 0 else ""
+                    ),
                     "total_input_other": total_input_other,
                     "total_input_cached": total_input_cached,
                     "total_output": total_output,
                     "sampled_supplements": len(sups),
                     "events": events,
-                    "cache_note": CACHE_NOTE,
+                    "cache_note": cache_note,
                 }
             )
         except Exception as e:

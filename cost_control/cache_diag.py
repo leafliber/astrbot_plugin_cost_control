@@ -25,15 +25,18 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
-from typing import Any
+from collections.abc import Iterable, Mapping
+from typing import TYPE_CHECKING, Any
 
-from astrbot.api.provider import ProviderRequest
+if TYPE_CHECKING:
+    from astrbot.api.provider import ProviderRequest
 
 from .config import get_config
 
 MAX_CACHE_EVENT_BLOB_CHARS = 2048
 _TINY_TOOLS_TEXT_CHARS = 512
 _MAX_DIFF_NAMES = 20
+CACHE_DISTORTED_NOTE = "中转流式未上报真实计量（不代表上游未命中缓存，已豁免低命中告警）"
 
 _GOOGLE_PROVIDER_HINTS = ("googlegenai", "google_genai", "gemini", "vertex")
 _ANTHROPIC_PROVIDER_HINTS = (
@@ -729,6 +732,180 @@ def _line_diff(
         return None
 
 
+def _non_neg_int(value: Any) -> int | None:
+    """将非负整数兼容转为 int（拒绝 bool 与负数，纯函数）。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        num = int(value)
+        return num if num >= 0 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _is_positive_number(value: Any) -> bool:
+    if isinstance(value, bool) or value is None:
+        return False
+    try:
+        return float(value) > 0
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _extract_raw_reported_output(raw_usage: Any) -> int | None:
+    """从序列化的 ``raw_usage`` 字典提取供应商原始上报输出 token 数（纯函数）。
+
+    兼容 Gemini ``usage_metadata``（``candidates_token_count + thoughts_token_count``，
+    若 ``total_token_count > prompt_token_count + tool_use_prompt_token_count`` 则视为
+    可推导真实输出而非畸变占位 0）以及 OpenAI/Anthropic 的 ``completion_tokens`` /
+    ``output_tokens``。无法识别时返回 None。
+    """
+    if not isinstance(raw_usage, Mapping):
+        return None
+    candidates = _non_neg_int(raw_usage.get("candidates_token_count"))
+    thoughts = _non_neg_int(raw_usage.get("thoughts_token_count"))
+    if candidates is not None or thoughts is not None:
+        reported_out = (candidates or 0) + (thoughts or 0)
+        if reported_out == 0:
+            prompt = _non_neg_int(raw_usage.get("prompt_token_count"))
+            tools = _non_neg_int(raw_usage.get("tool_use_prompt_token_count")) or 0
+            total = _non_neg_int(raw_usage.get("total_token_count"))
+            if prompt is not None and total is not None and total > (prompt + tools):
+                return total - (prompt + tools)
+        return reported_out
+    for key in ("completion_tokens", "output_tokens"):
+        val = _non_neg_int(raw_usage.get(key))
+        if val is not None:
+            return val
+    return None
+
+
+def is_cache_metering_distorted(record: Any) -> bool:
+    """判断记录是否属于「中转流式未上报真实计量」的畸变样本（纯函数）。
+
+    命中任一强证据即判定为畸变样本（不代表上游未命中缓存，豁免低命中告警）：
+    1. 记录或 ``billing_context`` 显式标记 ``cache_metering_distorted=True``；
+    2. 未观测到正缓存命中（``cache_read`` 与 ``token_input_cached`` 均 <= 0 或缺失），
+       且 ``usage_source``（顶层或 ``billing_context.usage_source``）为 ``"estimated"``；
+    3. 缓存为 0 或缺失，且供应商上报输出显式为 0（``token_output_reported == 0`` /
+       ``reported_output == 0`` / ``raw_usage`` 报告输出为 0），并伴随流式标记
+       （``streaming`` / ``time_to_first_chunk`` / ``time_to_first_token > 0``）或
+       本地估算/实际输出 > 0 的直接矛盾。
+
+    若上游已上报真实正缓存命中（``cache_read > 0`` 或 ``token_input_cached > 0``），
+    即使输出走本地估算（``usage_source == "estimated"``），也直接返回 False 保留真实命中。
+    对真实 ``usage_source == "provider"`` 且回报真实输出（``token_output_reported > 0``）
+    的 0% 缓存样本（如非流式或支持回报的通道）严格返回 False，绝不掩盖真缓存问题。
+    """
+    if record is None:
+        return False
+    get = (
+        record.get
+        if isinstance(record, Mapping)
+        else lambda k, default=None: getattr(record, k, default)
+    )
+    bc = get("billing_context")
+    bc = bc if isinstance(bc, Mapping) else {}
+
+    if get("cache_metering_distorted") is True or bc.get("cache_metering_distorted") is True:
+        return True
+
+    cache_read = _non_neg_int(get("cache_read"))
+    token_cached = _non_neg_int(get("token_input_cached"))
+    if (cache_read is not None and cache_read > 0) or (
+        token_cached is not None and token_cached > 0
+    ):
+        return False
+
+    usage_source = str(get("usage_source") or bc.get("usage_source") or "").strip().lower()
+    if usage_source == "estimated":
+        return True
+
+    reported_output = _non_neg_int(get("token_output_reported"))
+    if reported_output is None:
+        reported_output = _non_neg_int(get("reported_output"))
+    if reported_output is None:
+        reported_output = _non_neg_int(bc.get("token_output_reported"))
+    if reported_output is None:
+        reported_output = _extract_raw_reported_output(get("raw_usage"))
+    if reported_output != 0:
+        return False
+
+    is_streaming = bool(
+        get("streaming") is True
+        or bc.get("streaming") is True
+        or get("time_to_first_chunk") is not None
+        or _is_positive_number(get("time_to_first_token"))
+    )
+    if is_streaming:
+        return True
+
+    estimated_output = _non_neg_int(get("token_output_estimated"))
+    if estimated_output is None:
+        estimated_output = _non_neg_int(get("estimated_output"))
+    if estimated_output is None:
+        estimated_output = _non_neg_int(bc.get("token_output_estimated"))
+    actual_output = _non_neg_int(get("token_output")) or 0
+    return (estimated_output is not None and estimated_output > 0) or actual_output > 0
+
+
+def reported_cache(record: Any) -> int | None:
+    """保留供应商明确上报的零；旧记录默认的零无足够证据，中转流式畸变样本豁免返回 None。"""
+    if is_cache_metering_distorted(record):
+        return None
+    get = record.get if isinstance(record, Mapping) else lambda k: getattr(record, k, None)
+    bc = get("billing_context")
+    bc = bc if isinstance(bc, Mapping) else {}
+    if bc.get("cache_reported") is False:
+        return None
+    explicit = get("cache_read")
+    if explicit is not None:
+        return int(explicit)
+    cached = get("token_input_cached")
+    if cached is None:
+        return None
+    cached_int = int(cached)
+    if cached_int > 0:
+        return cached_int
+    usage_source = str(get("usage_source") or bc.get("usage_source") or "").strip().lower()
+    if usage_source == "provider" or bc.get("cache_reported") is True:
+        return 0
+    return None
+
+
+def summarize_cache_samples(records: Iterable[Any]) -> dict[str, Any]:
+    """统一聚合缓存命中率、有效样本、真 0% 样本、中转流式畸变豁免样本与未知样本（纯函数）。"""
+    rates: list[float] = []
+    cache_zero = 0
+    distorted = 0
+    unknown = 0
+    for rec in records or ():
+        if is_cache_metering_distorted(rec):
+            distorted += 1
+            continue
+        get = rec.get if isinstance(rec, Mapping) else lambda k: getattr(rec, k, None)
+        cache_read = reported_cache(rec)
+        rate = hit_rate(
+            cache_read,
+            get("token_input_other"),
+            get("cache_creation"),
+        )
+        if rate >= 0:
+            rates.append(rate)
+            if cache_read == 0:
+                cache_zero += 1
+        else:
+            unknown += 1
+    samples = len(rates)
+    return {
+        "cache_hit_rate": round(sum(rates) / samples, 1) if samples else 0.0,
+        "cache_samples": samples,
+        "cache_zero": cache_zero,
+        "cache_unreported_distorted": distorted,
+        "cache_unknown": unknown,
+    }
+
+
 def hit_rate(
     cache_read: int | None,
     input_other: int | None,
@@ -737,9 +914,11 @@ def hit_rate(
     """计算缓存命中率百分比（纯函数）。
 
     口径：``cache_read / (cache_read + input_other + cache_creation) * 100``。
-    输入全为 None 或分母为 0 时返回 -1（表示「无数据」，不计入告警）。
+    ``cache_read`` 为 None 或分母为 0 时返回 -1（表示「无数据」，不计入告警）。
     """
-    cr = int(cache_read or 0)
+    if cache_read is None:
+        return -1.0
+    cr = int(cache_read)
     io = int(input_other or 0)
     cc = int(cache_creation or 0)
     denom = cr + io + cc
@@ -1003,26 +1182,27 @@ class CacheDiagMixin:
         except Exception:
             return []
 
-    def check_hit_rate(self, record: dict[str, Any]) -> tuple[float, bool]:
-        """基于补充记录的 cache 字段计算命中率，判断是否低于阈值需告警。
+    def check_hit_rate(self, record: Any) -> tuple[float, bool]:
+        """基于补充记录或用量行的 cache 字段计算命中率，判断是否低于阈值需告警。
 
         ``cache_read`` 显式为 0（provider 报告零命中）时按 0 参与计算；仅当其缺失
         （None）时才回退到 ``token_input_cached``（TokenUsage 的缓存 token 数）。
+        若记录属于中转流式未上报真实计量的畸变样本（见 :func:`is_cache_metering_distorted`），
+        返回 ``(-1.0, False)`` 豁免低缓存命中告警。
 
         告警需同时满足：``cache_hit_rate_alert_enabled`` 开关开启 + 阈值 > 0 +
         命中率低于阈值。开关默认关闭，避免误刷屏。
 
         Returns:
-            ``(rate, should_alert)``。``rate`` 为百分比；无数据时 -1 且不告警。
+            ``(rate, should_alert)``。``rate`` 为百分比；无数据或畸变豁免时为 -1 且不告警。
         """
         try:
-            cache_read = record.get("cache_read")
-            if cache_read is None:
-                cache_read = record.get("token_input_cached")
+            get = record.get if isinstance(record, Mapping) else lambda k: getattr(record, k, None)
+            cache_read = reported_cache(record)
             rate = hit_rate(
                 cache_read,
-                record.get("token_input_other"),
-                record.get("cache_creation"),
+                get("token_input_other"),
+                get("cache_creation"),
             )
             if rate < 0:
                 return rate, False
