@@ -16,7 +16,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .budget import day_window_start, resolve_tz
-from .cache_diag import hit_rate
+from .cache_diag import CACHE_DISTORTED_NOTE, summarize_cache_samples
 from .config import get_config
 from .cost import (
     compute_cost_in_main,
@@ -141,10 +141,11 @@ def _aggregate_supplements(
     一条坏记录把整份报表打挂成空。
 
     Returns:
-        ``{"cache_hit_rate": float, "cache_samples": int, "avg_injection": float,
-        "injection_samples": int, "by_session": [...]}``。无样本时各率 / 均值为 0。
+        ``{"cache_hit_rate": float, "cache_samples": int, "cache_zero": int,
+        "cache_unreported_distorted": int, "cache_unreported_distorted_note": str,
+        "avg_injection": float, "injection_samples": int, "by_session": [...]}``。
+        无样本时各率 / 均值为 0；中转流式畸变样本单独计数，不计入有效命中率样本。
     """
-    cache_rates: list[float] = []
     injections: list[int] = []
     sessions: dict[str, dict[str, Any]] = {}
     _rates = rates or {}
@@ -152,17 +153,8 @@ def _aggregate_supplements(
     req_charged: set[tuple[str, str]] = set()
     failed = 0
     ordered = sorted(sups or [], key=lambda s: str(getattr(s, "created_at", None) or ""))
+    cache_summary = summarize_cache_samples(ordered)
     for s in ordered:
-        cache_read = getattr(s, "cache_read", None)
-        if cache_read is None:
-            cache_read = getattr(s, "token_input_cached", None)
-        rate = hit_rate(
-            cache_read,
-            getattr(s, "token_input_other", None),
-            getattr(s, "cache_creation", None),
-        )
-        if rate >= 0:
-            cache_rates.append(rate)
         inj = getattr(s, "injection_total", None)
         if inj is not None:
             try:
@@ -230,9 +222,13 @@ def _aggregate_supplements(
         }
         for umo, v in sorted(sessions.items(), key=lambda kv: kv[1]["tokens"], reverse=True)
     ]
+    distorted = int(cache_summary["cache_unreported_distorted"] or 0)
     return {
-        "cache_hit_rate": round(sum(cache_rates) / len(cache_rates), 1) if cache_rates else 0.0,
-        "cache_samples": len(cache_rates),
+        "cache_hit_rate": cache_summary["cache_hit_rate"],
+        "cache_samples": cache_summary["cache_samples"],
+        "cache_zero": cache_summary["cache_zero"],
+        "cache_unreported_distorted": distorted,
+        "cache_unreported_distorted_note": CACHE_DISTORTED_NOTE if distorted > 0 else "",
         "avg_injection": round(sum(injections) / len(injections)) if injections else 0,
         "injection_samples": len(injections),
         "by_session": by_session,
@@ -283,8 +279,12 @@ class AnalyticsMixin:
             "usage": {},
             "cost": 0.0,
             "cost_by_model": [],
+            "cost_by_plugin": [],
             "cache_hit_rate": 0.0,
             "cache_samples": 0,
+            "cache_zero": 0,
+            "cache_unreported_distorted": 0,
+            "cache_unreported_distorted_note": "",
             "avg_injection": 0,
             "injection_samples": 0,
             "top_sessions": [],
@@ -317,6 +317,21 @@ class AnalyticsMixin:
             sups = await self.query_supplements(start=start, end=now, limit=None)
             agg = _aggregate_supplements(sups, pricing, main_cur, rates)
 
+            cost_by_plugin: list[dict[str, Any]] = []
+            plugin_query = getattr(self, "query_plugin_leaderboard", None)
+            if callable(plugin_query):
+                try:
+                    cost_by_plugin = await plugin_query(
+                        pricing,
+                        start=start,
+                        end=now,
+                        main_cur=main_cur,
+                        rates=rates,
+                        limit=50,
+                    )
+                except Exception:
+                    cost_by_plugin = []
+
             return {
                 "window": window,
                 "start": start.isoformat(),
@@ -324,8 +339,12 @@ class AnalyticsMixin:
                 "usage": usage,
                 "cost": total_cost,
                 "cost_by_model": cost_by_model,
+                "cost_by_plugin": cost_by_plugin,
                 "cache_hit_rate": agg["cache_hit_rate"],
                 "cache_samples": agg["cache_samples"],
+                "cache_zero": agg["cache_zero"],
+                "cache_unreported_distorted": agg["cache_unreported_distorted"],
+                "cache_unreported_distorted_note": agg["cache_unreported_distorted_note"],
                 "avg_injection": agg["avg_injection"],
                 "injection_samples": agg["injection_samples"],
                 "top_sessions": agg["by_session"][:10],

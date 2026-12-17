@@ -460,58 +460,148 @@ async def test_response_uses_requested_model_and_provider_snapshot():
     assert record["response_id"] == "raw-id"
 
 
-def test_active_agent_usage_checks_event_identity_and_reads_cumulative_tokens(monkeypatch):
-    import sys
-    import types
+def test_supplement_has_no_active_agent_runners_import():
+    """回归：supplement.py 必须完全移除 AstrBot 4.30 已删除的 _ACTIVE_AGENT_RUNNERS 依赖。"""
+    from pathlib import Path
 
-    from cost_control.supplement import _active_agent_usage
-
-    event = SimpleNamespace(unified_msg_origin="u")
-    usage = SimpleNamespace(input_other=1200, input_cached=400, output=300)
-    runner = SimpleNamespace(
-        run_context=SimpleNamespace(context=SimpleNamespace(event=event)),
-        stats=SimpleNamespace(token_usage=usage),
+    src = (Path(__file__).resolve().parents[1] / "cost_control" / "supplement.py").read_text(
+        encoding="utf-8"
     )
-    module = types.ModuleType("astrbot.core.pipeline.process_stage.follow_up")
-    module._ACTIVE_AGENT_RUNNERS = {"u": runner}
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-    assert _active_agent_usage(event) == (1200, 400, 300)
-    assert _active_agent_usage(SimpleNamespace(unified_msg_origin="u")) is None
+    assert "_ACTIVE_AGENT_RUNNERS" not in src
+    assert "process_stage.follow_up" not in src
 
 
-async def test_collection_includes_prior_tool_loop_usage_without_replacing_cached_total(
-    monkeypatch,
-):
-    import sys
-    import types
+async def test_collection_correlates_multi_step_chat_request_stats_and_respects_watermark():
+    """AstrBot >=4.30 原生 ChatRequestStat 按 conversation_id + created_at 关联多步 tool-loop 用量。"""
+    from datetime import UTC, datetime, timedelta
 
-    event = SimpleNamespace(unified_msg_origin="u", _cost_control_provider=("p", "m"))
-    usage = SimpleNamespace(input_other=1200, input_cached=400, output=300)
-    runner = SimpleNamespace(
-        run_context=SimpleNamespace(context=SimpleNamespace(event=event)),
-        stats=SimpleNamespace(token_usage=usage),
-    )
-    module = types.ModuleType("astrbot.core.pipeline.process_stage.follow_up")
-    module._ACTIVE_AGENT_RUNNERS = {"u": runner}
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-    host = SupplementMixin()
-    host.get_pricing = lambda: {"user": {"p": {"mode": "per_token", "input": 1}}}
-    response = SimpleNamespace(
-        usage=SimpleNamespace(input_other=200, input_cached=100, output=50),
-        raw_completion={
-            "usage": {"cache_read_input_tokens": 100, "cache_creation_input_tokens": 10}
-        },
-    )
-    record = await host.collect_response(event, response)
-    assert (record["token_input_other"], record["token_input_cached"], record["token_output"]) == (
-        1200,
-        400,
-        300,
-    )
-    assert record["cache_read"] == 400
-    assert record["raw_usage"]["cache_read_input_tokens"] == 100
-    assert record["billing_context"]["collection"]["raw_usage_scope"] == "final_response"
-    assert usage.input_other == 1200  # never mutate shared runner stats
+    from astrbot.core.db.po import ChatRequestStat
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+    from sqlmodel import SQLModel
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:", future=True)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(
+                lambda c: SQLModel.metadata.create_all(
+                    c, tables=[ChatRequestStat.__table__], checkfirst=True
+                )
+            )
+        maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        now = datetime.now(UTC)
+        started = now - timedelta(seconds=5)
+        async with maker() as session:
+            session.add_all(
+                [
+                    # step 1（核心对话工具调用轮）
+                    ChatRequestStat(
+                        created_at=started + timedelta(seconds=1),
+                        provider_id="p",
+                        provider_model="m",
+                        umo="u",
+                        conversation_id="conv-1",
+                        plugin_id=None,
+                        status="completed",
+                        token_input_other=1000,
+                        token_input_cached=300,
+                        token_output=250,
+                        duration=1.2,
+                    ),
+                    # step 2（最终回复轮）
+                    ChatRequestStat(
+                        created_at=started + timedelta(seconds=3),
+                        provider_id="p",
+                        provider_model="m",
+                        umo="u",
+                        conversation_id="conv-1",
+                        plugin_id=None,
+                        status="completed",
+                        token_input_other=200,
+                        token_input_cached=100,
+                        token_output=50,
+                        duration=0.8,
+                    ),
+                    # 后台插件调用（带 plugin_id，绝不能混入核心对话归因）
+                    ChatRequestStat(
+                        created_at=started + timedelta(seconds=2),
+                        provider_id="p",
+                        provider_model="m",
+                        umo="u",
+                        conversation_id="conv-1",
+                        plugin_id="astrbot_plugin_memory_companion",
+                        status="completed",
+                        token_input_other=9999,
+                        token_input_cached=0,
+                        token_output=5000,
+                        duration=2.0,
+                    ),
+                    # 另一会话（不同 conversation_id，绝不能串台）
+                    ChatRequestStat(
+                        created_at=started + timedelta(seconds=2),
+                        provider_id="p",
+                        provider_model="m",
+                        umo="u2",
+                        conversation_id="conv-other",
+                        plugin_id=None,
+                        status="completed",
+                        token_input_other=8888,
+                        token_input_cached=0,
+                        token_output=1111,
+                        duration=1.0,
+                    ),
+                ]
+            )
+            await session.commit()
+
+        host = SupplementMixin()
+        host.context = SimpleNamespace(get_db=lambda: SimpleNamespace(get_db=maker))
+        host.get_pricing = lambda: {"user": {"p": {"mode": "per_token", "input": 1}}}
+
+        event = SimpleNamespace(
+            unified_msg_origin="u",
+            conversation_id="conv-1",
+            _cost_control_provider=("p", "m"),
+            _cost_control_req_started_at=started,
+        )
+        response = SimpleNamespace(
+            usage=SimpleNamespace(input_other=200, input_cached=100, output=50),
+            raw_completion={
+                "usage": {"cache_read_input_tokens": 100, "cache_creation_input_tokens": 10}
+            },
+        )
+        record = await host.collect_response(event, response)
+        assert (
+            record["token_input_other"],
+            record["token_input_cached"],
+            record["token_output"],
+        ) == (1200, 400, 300)
+        assert record["cache_read"] == 400
+        assert record["raw_usage"]["cache_read_input_tokens"] == 100
+        assert record["billing_context"]["collection"]["usage_scope"] == "chat_request_stats"
+        assert record["billing_context"]["collection"]["step_count"] == 2
+        assert record["billing_context"]["collection"]["raw_usage_scope"] == "final_response"
+
+        # 紧接着第二轮（无新 ChatRequestStat 行时，水位线防重复计入第一轮）
+        event2 = SimpleNamespace(
+            unified_msg_origin="u",
+            conversation_id="conv-1",
+            _cost_control_provider=("p", "m"),
+            _cost_control_req_started_at=started,
+        )
+        rec2 = await host.collect_response(
+            event2,
+            SimpleNamespace(
+                usage=SimpleNamespace(input_other=50, input_cached=10, output=5),
+                raw_completion=None,
+            ),
+        )
+        assert (rec2["token_input_other"], rec2["token_input_cached"], rec2["token_output"]) == (
+            50,
+            10,
+            5,
+        )
+    finally:
+        await engine.dispose()
 
 
 async def test_captured_provider_with_unknown_model_falls_back_to_response_model():

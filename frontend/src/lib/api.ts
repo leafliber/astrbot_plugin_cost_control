@@ -17,6 +17,7 @@ import type {
   DetectResult,
   ExprValidateResult,
   OverviewReport,
+  PluginLeaderboardResponse,
   PriceSelection,
   PricingResponse,
   Provider,
@@ -79,6 +80,8 @@ async function readConfig<T>(endpoint: string): Promise<T> {
 export const api = {
   // overview
   getOverview: (window: Window) => get<OverviewReport>("overview", { window }),
+  getPluginLeaderboard: (params?: Record<string, unknown>) =>
+    get<PluginLeaderboardResponse>("plugins/leaderboard", params),
   getAlerts: (window: Window) => get<AlertItem[]>("alerts", { window }),
   getCompare: (window: Window) => get<CompareResult | null>("compare", { window }),
   getTimeline: (

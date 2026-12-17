@@ -70,6 +70,41 @@ def test_line_diff_long_line_truncation():
     assert len(plus[0]["text"]) == 51  # 50 + …
 
 
+def test_line_diff_preserves_tail_injection_in_long_prompt_without_head_bloat():
+    """PR #14 + 紧凑 hunk 合并回归：250 行 system prompt 末尾变更必须完整保留，且不回填前部稳定行。"""
+    prefix = [f"stable line {i:03d}" for i in range(250)]
+    old = "\n".join(prefix + ["tail_inject: old"])
+    new = "\n".join(prefix + ["tail_inject: new"])
+    d = _line_diff(old, new, max_lines=40, context_lines=2)
+    assert d is not None
+    assert any(dl["op"] == "-" and dl["text"] == "tail_inject: old" for dl in d)
+    assert any(dl["op"] == "+" and dl["text"] == "tail_inject: new" for dl in d)
+    # 仅保留紧邻 2 行上下文（248, 249），不回填第 0..247 行稳定前缀
+    assert len(d) == 4
+    assert [dl["text"] for dl in d] == [
+        "stable line 248",
+        "stable line 249",
+        "tail_inject: old",
+        "tail_inject: new",
+    ]
+
+
+def test_line_diff_prioritizes_both_head_and_tail_changes_in_original_order():
+    """首尾同时存在变更时，所有变更行优先于上下文行保留，且维持原文顺序。"""
+    lines_old = [f"line {i:03d}" for i in range(220)]
+    lines_new = list(lines_old)
+    for i in range(5, 10):
+        lines_new[i] = f"head_changed {i}"
+    for i in range(210, 215):
+        lines_new[i] = f"tail_changed {i}"
+    d = _line_diff("\n".join(lines_old), "\n".join(lines_new), max_lines=24, context_lines=2)
+    assert d is not None
+    plus_texts = [dl["text"] for dl in d if dl["op"] == "+"]
+    assert plus_texts == [f"head_changed {i}" for i in range(5, 10)] + [
+        f"tail_changed {i}" for i in range(210, 215)
+    ]
+
+
 # ===== _format_tools =====
 
 

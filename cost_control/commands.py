@@ -22,6 +22,7 @@ from astrbot.api.event import AstrMessageEvent, filter
 
 from .attributor import ESTIMATION_NOTE
 from .budget import _DIM_ORDER, day_window_start, get_budget_overrides, resolve_tz
+from .cache_diag import CACHE_DISTORTED_NOTE, is_cache_metering_distorted
 from .config import get_budgets_cost_currency, get_config
 from .cost import compute_row_cost_in_main
 from .exchange_rates import convert, currency_to_symbol, get_main_currency, get_rates
@@ -56,6 +57,7 @@ class CommandsMixin:
     query_usage: Any
     query_usage_grouped: Any
     query_usage_cost_rows: Any
+    query_plugin_leaderboard: Any
     query_supplements: Any
     get_budgets: Any
     get_budgets_cost: Any
@@ -76,18 +78,71 @@ class CommandsMixin:
         refresh = str(get_config(getattr(self, "cfg", None), "refresh_time", "00:00"))
         return day_window_start(refresh, datetime.now(UTC), resolve_tz(self.context))
 
+    @staticmethod
+    def _format_plugin_row(item: dict[str, Any], sym: str) -> str:
+        """格式化单条按插件成本与缓存命中率排行行。"""
+        pid = str(item.get("plugin_id") or "<core>")
+        count = int(item.get("count", 0) or 0)
+        err_cnt = int(item.get("error_count", 0) or 0)
+        in_other = int(item.get("token_input_other", 0) or 0)
+        in_cached = int(item.get("token_input_cached", 0) or 0)
+        out_tok = int(item.get("token_output", 0) or 0)
+        hit = float(item.get("cache_hit_rate", 0.0) or 0.0)
+        samples = item.get("cache_samples")
+        distorted = int(item.get("cache_unreported_distorted", 0) or 0)
+        cost_val = float(item.get("cost", 0.0) or 0.0)
+        err_note = f"（异常{err_cnt}）" if err_cnt > 0 else ""
+        if distorted > 0 and samples is not None and int(samples) == 0:
+            hit_str = f"命中 未知（{distorted}条流式未上报已豁免）"
+        elif distorted > 0:
+            hit_str = f"命中 {hit:.1f}%（另{distorted}条流式未上报已豁免）"
+        else:
+            hit_str = f"命中 {hit:.1f}%"
+        return (
+            f"  · {pid}：{count}次{err_note} / {hit_str} / "
+            f"输{in_other} 缓{in_cached} 出{out_tok} / {sym}{cost_val:.4f}"
+        )
+
     @_command("cost")
-    async def cmd_cost(self, event: AstrMessageEvent):
-        """``/cost``：查询当前会话今日 token 用量与成本。"""
+    async def cmd_cost(self, event: AstrMessageEvent, scope: str = ""):
+        """``/cost [plugins]``：查询当前会话今日用量与成本，或全局按插件成本与缓存命中排行。"""
         try:
             umo = self._umo(event)
             d_start = self._day_start()
-            usage = await self.query_usage(umo=umo, start=d_start)
             pricing = self.get_pricing()
-            rows = await self.query_usage_cost_rows(pricing, umo=umo, start=d_start)
             main_cur = get_main_currency(getattr(self, "cfg", None))
             rates = get_rates(getattr(self, "cfg", None))
             sym = currency_to_symbol(main_cur)
+
+            mode = str(scope or "").strip().lower()
+            if mode in ("plugins", "plugin", "插件", "leaderboard", "all"):
+                plugin_query = getattr(self, "query_plugin_leaderboard", None)
+                if not callable(plugin_query):
+                    yield event.plain_result("当前运行环境暂不支持按插件维度查询。")
+                    return
+                items = await plugin_query(
+                    pricing,
+                    start=d_start,
+                    main_cur=main_cur,
+                    rates=rates,
+                    limit=15,
+                )
+                if not items:
+                    yield event.plain_result("🏆 今日按插件成本排行（全局）\n暂无用量数据")
+                    return
+                total_calls = sum(int(i.get("count", 0) or 0) for i in items)
+                total_cost = sum(float(i.get("cost", 0.0) or 0.0) for i in items)
+                lines = [
+                    "🏆 今日按插件成本与缓存命中排行（全局）",
+                    f"合计 {total_calls} 次调用，成本 ≈ {sym}{total_cost:.4f}",
+                ]
+                for item in items:
+                    lines.append(self._format_plugin_row(item, sym))
+                yield event.plain_result("\n".join(lines))
+                return
+
+            usage = await self.query_usage(umo=umo, start=d_start)
+            rows = await self.query_usage_cost_rows(pricing, umo=umo, start=d_start)
             by_model: dict[str, dict[str, Any]] = {}
             cost = 0.0
             errors = 0
@@ -120,6 +175,22 @@ class CommandsMixin:
             for name, item in top_models[:5]:
                 suffix = "（部分费用未知）" if item["errors"] else ""
                 lines.append(f"  · {name}：{item['count']}次 / {sym}{item['cost']:.4f}{suffix}")
+            plugin_query = getattr(self, "query_plugin_leaderboard", None)
+            if callable(plugin_query):
+                try:
+                    plugin_items = await plugin_query(
+                        pricing,
+                        start=d_start,
+                        main_cur=main_cur,
+                        rates=rates,
+                        limit=5,
+                    )
+                except Exception:
+                    plugin_items = []
+                if plugin_items:
+                    lines.append("按插件成本与缓存命中（今日全局 Top 5，/cost plugins 查看全部）：")
+                    for p_item in plugin_items:
+                        lines.append(self._format_plugin_row(p_item, sym))
             yield event.plain_result("\n".join(lines))
         except Exception as e:
             yield event.plain_result(f"查询失败：{e}")
@@ -195,20 +266,23 @@ class CommandsMixin:
             sups = await self.query_supplements(umo=umo, limit=10)
             lines = ["🗄 缓存诊断（本会话最近）"]
             rates: list[float] = []
+            distorted = 0
             for s in sups or []:
-                rate, _ = self.check_hit_rate(
-                    {
-                        "cache_read": getattr(s, "cache_read", None),
-                        "token_input_cached": getattr(s, "token_input_cached", 0),
-                        "token_input_other": getattr(s, "token_input_other", 0),
-                        "cache_creation": getattr(s, "cache_creation", None),
-                    }
-                )
+                if is_cache_metering_distorted(s):
+                    distorted += 1
+                    continue
+                rate, _ = self.check_hit_rate(s)
                 if rate >= 0:
                     rates.append(rate)
             if rates:
                 avg = sum(rates) / len(rates)
                 lines.append(f"平均命中率 ≈ {avg:.0f}%（{len(rates)} 条样本）")
+                if distorted > 0:
+                    lines.append(f"ℹ️ 另已豁免 {distorted} 条{CACHE_DISTORTED_NOTE}")
+            elif distorted > 0:
+                lines.append(
+                    f"暂无真实缓存命中样本（最近 {distorted} 条均为{CACHE_DISTORTED_NOTE}）"
+                )
             elif sups:
                 lines.append("暂无可用命中率样本（缓存数据缺失）")
             else:
@@ -241,17 +315,30 @@ class CommandsMixin:
             sym = currency_to_symbol(get_main_currency(getattr(self, "cfg", None)))
             report = await self.build_report(window=window)
             usage = report.get("usage", {}) or {}
+            cache_samples = int(report.get("cache_samples", 0) or 0)
+            cache_distorted = int(report.get("cache_unreported_distorted", 0) or 0)
+            if cache_samples == 0 and cache_distorted > 0:
+                cache_line = (
+                    f"平均缓存命中率：暂无真实样本（{cache_distorted} 条{CACHE_DISTORTED_NOTE}）"
+                )
+            else:
+                cache_line = (
+                    f"平均缓存命中率 ≈ {report.get('cache_hit_rate', 0)}%（{cache_samples} 样本）"
+                )
             lines = [
                 f"📊 成本报表（{window}）",
                 f"调用 {usage.get('count', 0)} 次，成本 ≈ {sym}{report.get('cost', 0):.4f}",
                 f"输入(非缓存) {usage.get('token_input_other', 0)} / "
                 f"缓存命中 {usage.get('token_input_cached', 0)} / "
                 f"输出 {usage.get('token_output', 0)}",
-                f"平均缓存命中率 ≈ {report.get('cache_hit_rate', 0)}%"
-                f"（{report.get('cache_samples', 0)} 样本）",
-                f"平均上下文注入 ≈ {report.get('avg_injection', 0)} token"
-                f"（{report.get('injection_samples', 0)} 样本）",
+                cache_line,
             ]
+            if cache_samples > 0 and cache_distorted > 0:
+                lines.append(f"  · 另有 {cache_distorted} 条{CACHE_DISTORTED_NOTE}")
+            lines.append(
+                f"平均上下文注入 ≈ {report.get('avg_injection', 0)} token"
+                f"（{report.get('injection_samples', 0)} 样本）"
+            )
             by_model = report.get("cost_by_model", []) or []
             if by_model:
                 lines.append("按模型成本（Top 5）：")
@@ -260,6 +347,11 @@ class CommandsMixin:
                         f"  · {m.get('model') or '?'}：{m.get('count', 0)}次 / "
                         f"{sym}{m.get('cost', 0):.4f}"
                     )
+            by_plugin = report.get("cost_by_plugin", []) or []
+            if by_plugin:
+                lines.append("按插件成本与缓存命中（Top 5）：")
+                for p in by_plugin[:5]:
+                    lines.append(self._format_plugin_row(p, sym))
             top = report.get("top_sessions", []) or []
             if top:
                 lines.append("Top 会话（按 token）：")

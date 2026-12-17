@@ -37,6 +37,11 @@ from typing import Any
 
 from .attributor import ESTIMATION_NOTE
 from .budget import resolve_tz
+from .cache_diag import (
+    CACHE_DISTORTED_NOTE,
+    is_cache_metering_distorted,
+    summarize_cache_samples,
+)
 from .config import (
     CONFIG_DEFAULTS,
     coerce_to_default_type,
@@ -232,6 +237,7 @@ class WebApiMixin:
     get_fallback_providers: Any
     query_usage: Any
     query_usage_grouped: Any
+    query_plugin_leaderboard: Any
     query_supplements: Any
     query_user_token_total: Any
     query_user_cost_total: Any
@@ -281,7 +287,13 @@ class WebApiMixin:
                     f"{prefix}/records/aggregate",
                     self.api_records_aggregate,
                     ["GET"],
-                    "明细二级聚合（按模型/会话）",
+                    "明细二级聚合（按模型/会话/插件）",
+                ),
+                (
+                    f"{prefix}/plugins/leaderboard",
+                    self.api_plugins_leaderboard,
+                    ["GET"],
+                    "按插件维度成本与缓存命中排行榜",
                 ),
                 (f"{prefix}/budgets", self.api_budgets, ["GET"], "预算配置与消耗"),
                 (f"{prefix}/providers", self.api_providers, ["GET"], "可用 Provider 列表"),
@@ -490,6 +502,10 @@ class WebApiMixin:
                 cost = None
                 cost_error = str(e)
 
+        bc = getattr(s, "billing_context", None)
+        bc = bc if isinstance(bc, dict) else {}
+        usage_source = getattr(s, "usage_source", None) or bc.get("usage_source")
+
         return {
             "umo": getattr(s, "umo", "") or "",
             "provider_id": getattr(s, "provider_id", "") or "",
@@ -500,6 +516,8 @@ class WebApiMixin:
             "token_output": token_output,
             "cache_creation": cache_creation,
             "cache_read": getattr(s, "cache_read", None),
+            "usage_source": usage_source,
+            "cache_metering_distorted": is_cache_metering_distorted(s),
             "injection_total": getattr(s, "injection_total", None),
             "attribution": getattr(s, "attribution", None),
             "cost": cost,
@@ -601,29 +619,23 @@ class WebApiMixin:
             from datetime import UTC, datetime
 
             from .analytics import report_window_start
-            from .cache_diag import hit_rate
 
             now = datetime.now(UTC)
             tz = resolve_tz(self.context)
             refresh = str(get_config(getattr(self, "cfg", None), "refresh_time", "00:00"))
             start = report_window_start(window, now, tz, refresh)
             sups = await self.query_supplements(start=start, limit=5000)
-            rates: list[float] = []
-            for s in sups:
-                cache_read = getattr(s, "cache_read", None)
-                if cache_read is None:
-                    cache_read = getattr(s, "token_input_cached", None)
-                rate = hit_rate(
-                    cache_read,
-                    getattr(s, "token_input_other", None),
-                    getattr(s, "cache_creation", None),
-                )
-                if rate >= 0:
-                    rates.append(rate)
-            samples = len(rates)
-            avg = round(sum(rates) / samples, 1) if samples else 0.0
-            # 样本>=5 且命中率<30% 才告警，避免小样本噪音
+            cache_summary = summarize_cache_samples(sups)
+            samples = cache_summary["cache_samples"]
+            avg = cache_summary["cache_hit_rate"]
+            distorted = cache_summary["cache_unreported_distorted"]
+            # 有效样本>=5 且命中率<30% 才告警；中转流式未上报真实计量的畸变样本已豁免。
             if samples >= 5 and avg < 30:
+                exempt_note = (
+                    f" 另已豁免 {distorted} 条{CACHE_DISTORTED_NOTE}。"
+                    if distorted > 0
+                    else ""
+                )
                 alerts.append(
                     {
                         "level": "warn",
@@ -633,6 +645,7 @@ class WebApiMixin:
                             f"当前窗口平均缓存命中率 {avg}%（{samples} 样本）。"
                             "缓存命中单价仅为非缓存的 1/10，提升命中率可显著降低成本。"
                             "排查 system prompt 稳定性、上下文重置、工具定义频繁变化。"
+                            f"{exempt_note}"
                         ),
                         "tab": "cache",
                     }
@@ -914,7 +927,7 @@ class WebApiMixin:
                     "cost_series": cost_series,
                     "bucket": bucket,
                     "days": days,
-                    "coverage_note": "基于 ProviderStat 全量历史（按 UTC 分桶，展示为本地日）",
+                    "coverage_note": "基于 AstrBot 原生用量表（ChatRequestStat / 历史 ProviderStat，按 UTC 分桶，展示为本地日）",
                 }
             )
         except Exception as e:
@@ -958,15 +971,70 @@ class WebApiMixin:
         except Exception as e:
             return self._err(str(e))
 
-    async def api_records_aggregate(self, **kwargs: Any) -> dict[str, Any]:
-        """``GET /records/aggregate``：按模型 / provider / 会话聚合 ProviderStat 用量。
+    async def api_plugins_leaderboard(self, **kwargs: Any) -> dict[str, Any]:
+        """``GET /plugins/leaderboard``：按 ``plugin_id``（含 ``<core>``）的成本与缓存命中排行榜。
 
-        Query：``by``（model|provider|umo，默认 model）、``umo`` / ``provider`` / ``model``
-        （可选）、``start`` / ``end``（ISO）。返回每组的 token 三类、条数、成本、占比。
+        Query：``window``（daily|weekly|monthly，默认 daily；若显式提供 ``start`` /
+        ``end`` ISO 时间则优先生效）、``umo`` / ``provider`` / ``model``（可选筛选）、
+        ``limit``（默认 50，上限 200）。
+        """
+        try:
+            from .analytics import report_window_start
+            from .config import get_currency_symbol, get_rates
+
+            window = self._param("window", "daily") or "daily"
+            start = self._parse_iso(self._param("start"))
+            end = self._parse_iso(self._param("end"), is_end=True)
+            if start is None and end is None:
+                now = datetime.now(UTC)
+                tz = resolve_tz(self.context)
+                refresh = str(get_config(getattr(self, "cfg", None), "refresh_time", "00:00"))
+                start = report_window_start(window, now, tz, refresh)
+                end = now
+            umo = self._param("umo") or None
+            provider = self._param("provider") or None
+            model = self._param("model") or None
+            try:
+                limit = max(1, min(200, int(self._param("limit", "50"))))
+            except (TypeError, ValueError):
+                limit = 50
+            pricing = self.get_pricing()
+            main_cur = get_currency_symbol(getattr(self, "cfg", None))
+            rates = get_rates(getattr(self, "cfg", None))
+            items = await self.query_plugin_leaderboard(
+                pricing,
+                start=start,
+                end=end,
+                umo=umo,
+                provider=provider,
+                model=model,
+                main_cur=main_cur,
+                rates=rates,
+                limit=limit,
+            )
+            return self._ok(
+                {
+                    "window": window,
+                    "start": start.isoformat() if start is not None else None,
+                    "end": end.isoformat() if end is not None else None,
+                    "total_cost": round(sum(float(i.get("cost", 0) or 0) for i in items), 6),
+                    "total_tokens": sum(int(i.get("tokens", 0) or 0) for i in items),
+                    "total_calls": sum(int(i.get("count", 0) or 0) for i in items),
+                    "items": items,
+                }
+            )
+        except Exception as e:
+            return self._err(str(e))
+
+    async def api_records_aggregate(self, **kwargs: Any) -> dict[str, Any]:
+        """``GET /records/aggregate``：按模型 / provider / 会话 / 插件聚合原生用量。
+
+        Query：``by``（model|provider|umo|plugin，默认 model）、``umo`` / ``provider`` /
+        ``model``（可选）、``start`` / ``end``（ISO）。返回每组的 token 三类、条数、成本、占比。
         """
         try:
             by = self._param("by", "model") or "model"
-            if by not in ("model", "provider", "umo"):
+            if by not in ("model", "provider", "umo", "plugin"):
                 by = "model"
             start = self._parse_iso(self._param("start"))
             end = self._parse_iso(self._param("end"), is_end=True)
@@ -979,6 +1047,28 @@ class WebApiMixin:
             main_cur = get_currency_symbol(getattr(self, "cfg", None))
             rates = get_rates(getattr(self, "cfg", None))
             from .cost import compute_row_cost_in_main
+
+            if by == "plugin":
+                items = await self.query_plugin_leaderboard(
+                    pricing,
+                    start=start,
+                    end=end,
+                    umo=umo,
+                    provider=provider,
+                    model=model,
+                    main_cur=main_cur,
+                    rates=rates,
+                    limit=200,
+                )
+                total_tokens = sum(int(i.get("tokens", 0) or 0) for i in items)
+                groups_out = [{**i, "key": i["plugin_id"]} for i in items]
+                return self._ok(
+                    {
+                        "by": by,
+                        "total_tokens": total_tokens,
+                        "groups": groups_out,
+                    }
+                )
 
             # model / provider 维度：用 (provider_id, provider_model) 底层行精确算成本
             # （按 provider_id 匹配用户定价），再二次聚合到请求维度。会话维度另外
@@ -1523,26 +1613,19 @@ class WebApiMixin:
             refresh = str(get_config(getattr(self, "cfg", None), "refresh_time", "00:00"))
             start = report_window_start(window, now, tz, refresh)
             sups = await self.query_supplements(start=start, limit=limit)
-            from .cache_diag import hit_rate
-
-            rates: list[float] = []
-            for s in sups:
-                cache_read = getattr(s, "cache_read", None)
-                if cache_read is None:
-                    cache_read = getattr(s, "token_input_cached", None)
-                rate = hit_rate(
-                    cache_read,
-                    getattr(s, "token_input_other", None),
-                    getattr(s, "cache_creation", None),
-                )
-                if rate >= 0:
-                    rates.append(rate)
+            cache_summary = summarize_cache_samples(sups)
             # 窗口总量走 SQL 全量聚合（supplements 只取了最近 limit 条样本，
-            # 直接求和会把窗口总量截断成样本总量）；命中率仍基于样本计算。
+            # 直接求和会把窗口总量截断成样本总量）；命中率仍基于有效样本计算。
             total_input_other, total_input_cached, total_output = (
                 await self.sum_supplement_tokens(start=start)
             )
-            avg = round(sum(rates) / len(rates), 1) if rates else 0.0
+            avg = cache_summary["cache_hit_rate"]
+            distorted = cache_summary["cache_unreported_distorted"]
+            cache_note = (
+                f"{CACHE_NOTE} 另有 {distorted} 条{CACHE_DISTORTED_NOTE}。"
+                if distorted > 0
+                else CACHE_NOTE
+            )
 
             events: list[dict[str, Any]] = []
             try:
@@ -1565,13 +1648,19 @@ class WebApiMixin:
             return self._ok(
                 {
                     "cache_hit_rate": avg,
-                    "samples": len(rates),
+                    "samples": cache_summary["cache_samples"],
+                    "cache_zero": cache_summary["cache_zero"],
+                    "cache_unreported_distorted": distorted,
+                    "cache_unknown": cache_summary["cache_unknown"],
+                    "cache_unreported_distorted_note": (
+                        CACHE_DISTORTED_NOTE if distorted > 0 else ""
+                    ),
                     "total_input_other": total_input_other,
                     "total_input_cached": total_input_cached,
                     "total_output": total_output,
                     "sampled_supplements": len(sups),
                     "events": events,
-                    "cache_note": CACHE_NOTE,
+                    "cache_note": cache_note,
                 }
             )
         except Exception as e:

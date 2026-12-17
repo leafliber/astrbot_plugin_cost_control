@@ -257,7 +257,7 @@ export function SettingsView({
     {
       key: "usage_stats",
       label: "原生用量记录",
-      desc: "AstrBot 内置 ProviderStat 表（全量 token 用量记录）",
+      desc: "AstrBot 内置原生用量表（ChatRequestStat / 历史 ProviderStat）",
     },
     {
       key: "ai_diag",
