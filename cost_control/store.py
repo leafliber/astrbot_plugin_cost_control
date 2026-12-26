@@ -17,7 +17,7 @@ from typing import Any
 
 from astrbot import logger
 from astrbot.api.star import StarTools
-from sqlalchemy import delete, text
+from sqlalchemy import DateTime, delete, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlmodel import JSON, Field, SQLModel, select
 
@@ -84,6 +84,7 @@ class CostSupplement(SQLModel, table=True):  # type: ignore[call-arg]
     pricing_period_name: str | None = Field(default=None)
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(UTC),
+        sa_type=DateTime(timezone=False),
         index=True,
     )
 
@@ -111,6 +112,7 @@ class CacheEvent(SQLModel, table=True):  # type: ignore[call-arg]
     after: dict[str, Any] | None = Field(default=None, sa_type=JSON)
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(UTC),
+        sa_type=DateTime(timezone=False),
         index=True,
     )
 
@@ -278,13 +280,9 @@ class StoreMixin:
             await self.init_store()
         return self._session_maker
 
-    async def save_supplement(self, record: dict[str, Any]) -> None:
-        """保存一条补充采集记录。
-
-        Args:
-            record: ``SupplementMixin.collect_response`` 返回的记录 dict。
-        """
-        row = CostSupplement(
+    @staticmethod
+    def _supplement_row(record: dict[str, Any]) -> CostSupplement:
+        return CostSupplement(
             umo=record.get("umo", "") or "",
             provider_id=record.get("provider_id", "") or "",
             provider_model=record.get("provider_model"),
@@ -308,9 +306,14 @@ class StoreMixin:
             pricing_period_name=record.get("pricing_period_name"),
             created_at=record.get("created_at") or datetime.now(UTC),
         )
+
+    async def save_supplement(
+        self, record: dict[str, Any], *following_steps: dict[str, Any]
+    ) -> None:
+        """同一次响应的工具调用步骤按时间顺序在同一事务写入。"""
         maker = await self._ensure_session_maker()
         async with maker() as session:
-            session.add(row)
+            session.add_all([self._supplement_row(r) for r in (record, *following_steps)])
             await session.commit()
 
     async def query_supplements(
@@ -611,7 +614,7 @@ class StoreMixin:
 
                 - ``supplements`` — 补充采集记录（CostSupplement 表）
                 - ``cache_events`` — 缓存破坏事件（CacheEvent 表）
-                - ``usage_stats`` — 原生用量记录（ProviderStat 表）
+                - ``usage_stats`` — 新旧原生用量记录
                 - ``ai_diag`` — AI 诊断缓存文件
 
         未知模块返回 0。
@@ -634,15 +637,9 @@ class StoreMixin:
                     await session.commit()
                     return int(r.rowcount or 0)
             elif module == "usage_stats":
-                # 清空 AstrBot 原生 ProviderStat 表
-                from astrbot.core.db.po import ProviderStat
-                from sqlalchemy import delete as sa_delete
+                from .native_usage import delete_native_usage
 
-                session_maker = self.context.session_maker  # type: ignore[attr-defined]
-                async with session_maker() as session:
-                    r = await session.execute(sa_delete(ProviderStat))
-                    await session.commit()
-                    return int(r.rowcount or 0)
+                return await delete_native_usage(self.context, provider_id=None)
             elif module == "ai_diag":
                 import os
 

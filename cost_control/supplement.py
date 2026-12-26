@@ -3,7 +3,7 @@
 在 ``on_llm_response`` 钩子里解析 ``LLMResponse.usage``（``TokenUsage``）与
 ``LLMResponse.raw_completion`` 中的 cache 字段（如 Anthropic 的
 ``cache_creation_input_tokens`` / ``cache_read_input_tokens``），补充原生
-``ProviderStat`` 未记录的信息，交由 ``StoreMixin.save_supplement`` 写入独立库。
+统计表未记录的信息，交由 ``StoreMixin.save_supplement`` 写入独立库。
 
 注意：``TokenUsage`` 仅含 ``input_other`` / ``input_cached`` / ``output``，
 ``cache_creation`` 需从 ``raw_completion`` 解析。不同 provider 的 raw 类型不同
@@ -206,16 +206,51 @@ class SupplementMixin:
     # 由 ``Main`` 宿主提供（Mixin 不定义 ``__init__``）。
     context: Any
 
+    async def collect_steps(self, event: AstrMessageEvent, resp: Any) -> list[dict[str, Any]]:
+        """4.30 按步骤保留实际供应商和时间。旧版继续读取同一事件的 runner 累计量。"""
+        from .native_usage import chat_steps
+
+        start = getattr(event, "_cost_control_req_started_at", None)
+        cid = self._get_conversation_id(event)
+        umo = self._get_umo(event)
+        if isinstance(start, datetime) and cid and umo:
+            try:
+                end = datetime.now(UTC)
+                # 同一个 event 收到后续输入时，下一次响应只匹配新产生的步骤。
+                event._cost_control_req_started_at = end
+                steps = await chat_steps(self.context.get_db(), umo, cid, start, end)
+                if steps and steps[-1].status == "completed":
+                    # 宿主可能丢弃队列中最后一条写入。用量不匹配时不把前一步当成最终响应。
+                    last = steps[-1]
+                    final = getattr(resp, "usage", None)
+                    reported = (last.token_input_other, last.token_input_cached, last.token_output)
+                    if final is not None and any(v is not None for v in reported):
+                        if _normalize_usage(final, None) != tuple(v or 0 for v in reported):
+                            return [await self.collect_response(event, resp)]
+                    # 只有最后一步有 SDK 原始响应，不能重复应用缓存和 service_tier。
+                    records = [
+                        await self.collect_response(event, None, stat=step)
+                        for step in steps[:-1]
+                    ]
+                    records.append(await self.collect_response(event, resp, stat=steps[-1]))
+                    return records
+            except Exception as exc:
+                logger.warning("原生步骤读取失败，回退到响应采样：%s", type(exc).__name__)
+        return [await self.collect_response(event, resp)]
+
     async def collect_response(
         self,
         event: AstrMessageEvent,
         resp: Any,
+        *,
+        stat: Any = None,
     ) -> dict[str, Any]:
         """从 LLM 响应解析 usage 与 raw cache 字段，组装补充记录 dict。
 
         Args:
             event: 触发响应的 ``AstrMessageEvent``。
-            resp: ``LLMResponse`` 对象，含 ``usage`` 与 ``raw_completion``。
+            resp: 最终一步的 ``LLMResponse``，之前步骤为 None。
+            stat: AstrBot 4.30 的原生步骤记录，旧版为 None。
 
         Returns:
             包含 umo / provider_id / provider_model / token 三类 /
@@ -225,10 +260,16 @@ class SupplementMixin:
         from .cost import TieredExprEvaluationError, compute_cost_with_currency
 
         usage = getattr(resp, "usage", None)
+        if stat is not None and usage is None:
+            usage = {
+                "input_other": stat.token_input_other,
+                "input_cached": stat.token_input_cached,
+                "output": stat.token_output,
+            }
         raw = getattr(resp, "raw_completion", None)
         cache_creation, cache_read, raw_usage, cache_creation_1h = _extract_cache(raw)
         token_input_other, token_input_cached, token_output = _normalize_usage(usage, cache_read)
-        total_usage = _active_agent_usage(event)
+        total_usage = _active_agent_usage(event) if stat is None else None
         response_usage = _normalize_usage(usage, None)
         has_prior_usage = total_usage is not None and sum(total_usage) > sum(response_usage)
         if total_usage is not None and has_prior_usage:
@@ -243,7 +284,14 @@ class SupplementMixin:
 
         umo = self._get_umo(event)
         conversation_id = self._get_conversation_id(event)
-        provider_id, provider_model = await self._get_provider_info(umo, raw, event=event)
+        if stat is None:
+            provider_id, provider_model = await self._get_provider_info(umo, raw, event=event)
+            created = datetime.now(UTC)
+        else:
+            provider_id, provider_model = stat.provider_id, stat.provider_model
+            created = stat.created_at
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=UTC)
         response_id = getattr(resp, "id", None) or _field(raw, "id")
         user_id = _safe_sender_id(event)
         request_id = _read_request_id(event)
@@ -267,7 +315,6 @@ class SupplementMixin:
             cc1h = int(cache_creation or 0)
 
         # 固化原始货币成本金额与符号（展示时按当前汇率换算到主货币）。
-        created = datetime.now(UTC)
         usage_dict = {
             "token_input_other": token_input_other,
             "token_input_cached": token_input_cached,
@@ -329,9 +376,11 @@ class SupplementMixin:
         )
 
     def _get_conversation_id(self, event: Any) -> str | None:
-        # on_llm_response 阶段 event 不直接暴露 conversation_id；留空，
-        # 后续按 umo + created_at 与 ProviderStat 关联。
-        cid = getattr(event, "conversation_id", None)
+        cid = (
+            getattr(event, "_cost_control_conversation_id", None)
+            or getattr(getattr(event, "agent_session", None), "session_id", None)
+            or getattr(event, "conversation_id", None)
+        )
         return str(cid) if cid else None
 
     async def _get_provider_info(
@@ -365,6 +414,9 @@ class SupplementMixin:
     def record_request_provider(self, event: Any, req: Any) -> None:
         """在请求尾部固定 Provider/模型，防止等待响应期间切换模型导致记错账。"""
         try:
+            conv = getattr(req, "conversation", None)
+            event._cost_control_conversation_id = getattr(conv, "cid", None)
+            event._cost_control_req_started_at = datetime.now(UTC)
             prov = self.context.get_using_provider(self._get_umo(event))
             meta = prov.meta() if prov is not None else None
             model = getattr(req, "model", None) or getattr(meta, "model", None)

@@ -226,7 +226,8 @@ class Main(
         if not self._event_enabled(event):
             return
         try:
-            record = await self.collect_response(event, resp)
+            records = await self.collect_steps(event, resp)
+            record = records[-1]
             umo = record.get("umo", "") or ""
             # 把 tail 算出的注入归因挂到本次补充记录
             if umo:
@@ -235,7 +236,7 @@ class Main(
                 if inj:
                     record["injection_total"] = inj.get("injected_total")
                     record["attribution"] = inj.get("final")
-            await self.save_supplement(record)
+            await self.save_supplement(*records)
             # 缓存命中率低于阈值则告警（带冷却）
             rate, alert = self.check_hit_rate(record)
             if alert:
