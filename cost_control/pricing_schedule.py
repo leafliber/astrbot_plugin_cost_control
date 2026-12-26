@@ -191,8 +191,8 @@ def normalize_pricing_schedule(
         if adjustment_type == "multiplier":
             # 0 是合法分时倍率（该时段计零成本），仅拒绝负数与非数值。
             try:
-                value = float(adjustment.get("value"))
-            except (TypeError, ValueError):
+                value = float(adjustment["value"])
+            except (KeyError, TypeError, ValueError, OverflowError):
                 value = -1.0
             if not math.isfinite(value) or value < 0 or value > 100:
                 _fail(f"{plabel}.adjustment.value 必须在 0–100 之间", strict=strict)

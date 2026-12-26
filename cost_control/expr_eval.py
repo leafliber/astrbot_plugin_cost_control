@@ -468,6 +468,8 @@ def _context_dt(context: dict[str, Any], tz: Any) -> datetime:
     """
     resolved = _parse_tz(tz)
     created = context.get("created_at") if isinstance(context, dict) else None
+    if created is None:
+        raise ValueError("时间表达式缺少有效 created_at")
     if isinstance(created, str):
         try:
             created = datetime.fromisoformat(created.strip())

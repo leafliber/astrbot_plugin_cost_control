@@ -1049,8 +1049,7 @@ async def _sync_all_locked(
     else:
         targets = [s for s in sources if isinstance(s, str) and s.strip()]
     # 去重保持顺序
-    seen: set[str] = set()
-    targets = [s for s in targets if not (s in seen or seen.add(s))]
+    targets = list(dict.fromkeys(targets))
     if not targets:
         return {"ok": True, "updated_at": catalog.updated_at, "results": []}
 

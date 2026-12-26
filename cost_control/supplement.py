@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -205,6 +206,7 @@ class SupplementMixin:
 
     # 由 ``Main`` 宿主提供（Mixin 不定义 ``__init__``）。
     context: Any
+    get_pricing: Callable[[], dict[str, Any]]
 
     async def collect_steps(self, event: AstrMessageEvent, resp: Any) -> list[dict[str, Any]]:
         """4.30 按步骤保留实际供应商和时间。旧版继续读取同一事件的 runner 累计量。"""
@@ -392,8 +394,8 @@ class SupplementMixin:
     ) -> tuple[str | None, str | None]:
         captured = getattr(event, "_cost_control_provider", None)
         if captured is not None:
-            provider_id, model = captured
-            return provider_id, model or _field(raw, "model")
+            captured_id, captured_model = captured
+            return captured_id, captured_model or _field(raw, "model")
         provider_id: str | None = None
         model: str | None = None
         try:

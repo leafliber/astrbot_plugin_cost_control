@@ -598,6 +598,16 @@ def test_newapi_resolution_debug_logs_strip_url_credentials(caplog, monkeypatch)
     assert "sk-in-url" not in text
 
 
+async def test_sync_all_deduplicates_sources_in_requested_order(monkeypatch, tmp_path):
+    def sync(source, *args, **kwargs):
+        return ps.SourceResult(source=source)
+
+    monkeypatch.setattr(ps, "sync_source", sync)
+    sources = ["openrouter", "litellm", "openrouter", "modelsdev", "litellm"]
+    result = await ps.sync_all({}, str(tmp_path), sources=sources)
+    assert [r["source"] for r in result["results"]] == ["openrouter", "litellm", "modelsdev"]
+
+
 def test_sync_all_isolates_failures_and_saves(monkeypatch, tmp_path):
     litellm_url = ps.SOURCE_URLS["litellm"]
     bodies = {

@@ -19,7 +19,7 @@ from astrbot import logger
 from astrbot.api.star import StarTools
 from sqlalchemy import DateTime, delete, event, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlmodel import JSON, Field, SQLModel, select
+from sqlmodel import JSON, Field, SQLModel, col, select
 
 PLUGIN_NAME = "astrbot_plugin_cost_control"
 
@@ -82,9 +82,10 @@ class CostSupplement(SQLModel, table=True):  # type: ignore[call-arg]
     # 分时定价命中的稳定 ID / 展示名；未命中或旧记录为 NULL。
     pricing_period_id: str | None = Field(default=None, index=True)
     pricing_period_name: str | None = Field(default=None)
+    # 显式指定 SQLAlchemy 的 DateTime 类（默认 timezone=False），沿用旧库的 UTC 格式。
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(UTC),
-        sa_type=DateTime(timezone=False),
+        sa_type=DateTime,
         index=True,
     )
 
@@ -112,7 +113,7 @@ class CacheEvent(SQLModel, table=True):  # type: ignore[call-arg]
     after: dict[str, Any] | None = Field(default=None, sa_type=JSON)
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(UTC),
-        sa_type=DateTime(timezone=False),
+        sa_type=DateTime,
         index=True,
     )
 
@@ -364,8 +365,10 @@ class StoreMixin:
             "umo",
         )
         col_name = order_by if order_by in _ORDER_WHITELIST else "created_at"
-        col = getattr(CostSupplement, col_name)
-        order_col = col.desc() if (order_dir or "desc").lower() != "asc" else col.asc()
+        sort_column = getattr(CostSupplement, col_name)
+        order_col = (
+            sort_column.desc() if (order_dir or "desc").lower() != "asc" else sort_column.asc()
+        )
         stmt = select(CostSupplement)
         if umo:
             stmt = stmt.where(CostSupplement.umo == umo)
@@ -474,12 +477,13 @@ class StoreMixin:
                     ),
                     0,
                 )
+                user_id = col(CostSupplement.user_id)
                 stmt = (
-                    select(CostSupplement.user_id, total)
-                    .where(CostSupplement.user_id.is_not(None))
-                    .where(CostSupplement.user_id != "")
-                    .group_by(CostSupplement.user_id)
-                    .order_by(total.desc(), CostSupplement.user_id.asc())
+                    select(user_id, total)
+                    .where(user_id.is_not(None))
+                    .where(user_id != "")
+                    .group_by(user_id)
+                    .order_by(total.desc(), user_id.asc())
                     .limit(limit)
                 )
                 if start:
@@ -597,11 +601,11 @@ class StoreMixin:
             async with maker() as session:
                 n = 0
                 r1 = await session.execute(
-                    delete(CostSupplement).where(CostSupplement.created_at < before)  # type: ignore[arg-type]
+                    delete(CostSupplement).where(col(CostSupplement.created_at) < before)
                 )
                 n += int(r1.rowcount or 0)
                 r2 = await session.execute(
-                    delete(CacheEvent).where(CacheEvent.created_at < before)  # type: ignore[arg-type]
+                    delete(CacheEvent).where(col(CacheEvent.created_at) < before)
                 )
                 n += int(r2.rowcount or 0)
                 await session.commit()
@@ -622,7 +626,7 @@ class StoreMixin:
         maker = await self._ensure_session_maker()
         async with maker() as session:
             result = await session.execute(
-                delete(CostSupplement).where(CostSupplement.provider_id == pid)
+                delete(CostSupplement).where(col(CostSupplement.provider_id) == pid)
             )
             await session.commit()
             return int(result.rowcount or 0)

@@ -477,8 +477,8 @@ def _normalize_per_tier(entry: dict[str, Any], currency: str) -> dict[str, Any] 
         if not isinstance(t, dict):
             continue
         try:
-            threshold = int(t.get("threshold_tokens"))
-        except (TypeError, ValueError, OverflowError):
+            threshold = int(t["threshold_tokens"])
+        except (KeyError, TypeError, ValueError, OverflowError):
             continue
         if threshold < 0:
             continue

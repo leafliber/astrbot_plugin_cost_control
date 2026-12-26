@@ -175,6 +175,9 @@ def test_date_only_end_excludes_next_midnight():
     {"mode": "tiered_expr", "expr": "no_such_function()"},
     {"mode": "per_tier", "base": {"input": 1}, "service_tiers": {}},
     {"mode": "per_tier", "base": {"input": 1}, "context_tiers": [None]},
+    {"mode": "per_tier", "base": {"input": 1}, "context_tiers": [{"input": 2}]},
+    {"mode": "per_tier", "base": {"input": 1},
+     "context_tiers": [{"threshold_tokens": None, "input": 2}]},
     {"mode": "per_tier", "base": {"input": 1},
      "context_tiers": [{"threshold_tokens": 1.5, "input": 2}]},
     {"mode": "per_tier", "base": {"input": 1},
@@ -197,10 +200,13 @@ def test_pricing_write_preserves_explicit_zero_prices_and_multipliers():
     merged, error = host._validate_save_payload({"pricing": {
         "free": {"mode": "per_turn", "price": 0},
         "tiered": {"mode": "per_tier", "base": {"input": 1},
+                   "context_tiers": [{"threshold_tokens": 0, "input": 0}],
                    "service_tiers": [{"match": "free", "input_multiplier": 0}]},
     }})
     assert error == ""
     assert merged["pricing"]["free"]["price"] == 0
+    assert merged["pricing"]["tiered"]["context_tiers"][0]["threshold_tokens"] == 0
+    assert merged["pricing"]["tiered"]["context_tiers"][0]["input"] == 0
     assert merged["pricing"]["tiered"]["service_tiers"][0]["input_multiplier"] == 0
 
 

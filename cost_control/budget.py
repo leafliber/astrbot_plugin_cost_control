@@ -27,7 +27,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -256,6 +256,7 @@ class BudgetMixin:
     # 兄弟 Mixin 提供。
     query_usage: Any
     query_usage_grouped: Any
+    query_usage_cost_rows: Callable[..., Awaitable[list[dict[str, Any]]]]
     query_supplements: Any
     query_user_token_total: Any
     query_user_cost_total: Any

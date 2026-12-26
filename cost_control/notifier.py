@@ -55,6 +55,7 @@ class NotifierMixin:
 
     # 由 ``Main`` 宿主提供（Mixin 不定义 ``__init__``）。
     context: Any
+    _notification_locks: WeakValueDictionary[str, asyncio.Lock] | None = None
     # 兄弟 ``StoreMixin`` 提供（Preference 读写）。
     get_pref: Any
     set_pref: Any
@@ -82,9 +83,9 @@ class NotifierMixin:
         )
         # 读 Preference 和写 Preference 都会让出事件循环，必须把检查、发送与
         # 标记放在同一会话锁中。弱引用表使空闲会话的锁自动释放，避免长期增长。
-        locks = getattr(self, "_notification_locks", None)
-        if locks is None:
-            locks = self._notification_locks = WeakValueDictionary()
+        if self._notification_locks is None:
+            self._notification_locks = WeakValueDictionary()
+        locks = self._notification_locks
         lock = locks.get(umo)
         if lock is None:
             lock = asyncio.Lock()

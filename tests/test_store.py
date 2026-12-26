@@ -164,6 +164,19 @@ async def test_close_store_is_idempotent_and_prevents_late_reopening(store):
         await store.save_supplement({"umo": "late-callback"})
 
 
+async def test_cleanup_respects_utc_cutoff_in_both_tables(store):
+    cutoff = datetime(2026, 9, 1, tzinfo=UTC)
+    for umo, created in (("old", cutoff - timedelta(microseconds=1)), ("keep", cutoff)):
+        await store.save_supplement({"umo": umo, "created_at": created})
+        await store.save_cache_event({"umo": umo, "type": "tools_change", "created_at": created})
+
+    assert await store.cleanup_old_supplements(cutoff) == 2
+    for rows in (await store.query_supplements(), await store.query_cache_events()):
+        assert [row.umo for row in rows] == ["keep"]
+        # SQLite 的历史时间列按 UTC 写入，读回不带时区。
+        assert rows[0].created_at == cutoff.replace(tzinfo=None)
+
+
 async def test_pool_config_and_recent_query_indexes(store):
     from sqlalchemy import text
 

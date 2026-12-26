@@ -13,7 +13,9 @@ cron 触发时按 ``handler()`` 无参调用（``payload`` 为空）。
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from astrbot import logger
@@ -52,7 +54,9 @@ class ScheduleMixin:
 
     # 由 ``Main`` 宿主提供（Mixin 不定义 ``__init__``）。
     context: Any
+    _cron_job_ids: set[str] | None = None
     # 兄弟 Mixin 提供。
+    get_data_dir: Callable[[], Path]
     query_usage: Any
     query_usage_grouped: Any
     cleanup_old_supplements: Any
@@ -66,17 +70,16 @@ class ScheduleMixin:
         job = await manager.add_basic_job(**kwargs)
         job_id = getattr(job, "job_id", None)
         if job_id:
-            owned = getattr(self, "_cron_job_ids", None)
-            if owned is None:
-                owned = self._cron_job_ids = set()
-            owned.add(str(job_id))
+            if self._cron_job_ids is None:
+                self._cron_job_ids = set()
+            self._cron_job_ids.add(str(job_id))
             if getattr(self, "_cron_closed", False):
                 await self.unregister_cron()
 
     async def unregister_cron(self) -> None:
         """卸载时撤销本实例的调度及宿主持有的回调引用，可重复调用。"""
         self._cron_closed = True
-        owned = getattr(self, "_cron_job_ids", None)
+        owned = self._cron_job_ids
         if not owned:
             return
         for job_id in tuple(owned):

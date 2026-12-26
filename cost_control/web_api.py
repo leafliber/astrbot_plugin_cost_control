@@ -32,6 +32,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -48,7 +49,8 @@ from .config import (
     switches_from_config,
 )
 from .default_pricing import DEFAULT_PRICING
-from .price_sources import merged_provider_config
+from .price_catalog import PriceCatalog
+from .price_sources import ProviderCfgFn, merged_provider_config
 from .pricing_clusters import (
     build_provider_pricing_clusters,
     normalize_pricing_multipliers,
@@ -195,9 +197,11 @@ def _normalize_api_pricing_entry(entry: Any) -> dict[str, Any]:
                     raise ValueError(f"{label} 必须是对象")
                 if key == "context_tiers":
                     threshold = tier.get("threshold_tokens")
-                    number(threshold, f"{label}.threshold_tokens")
+                    if threshold is None:
+                        raise ValueError(f"{label}.threshold_tokens 必须是非负整数")
+                    parsed = number(threshold, f"{label}.threshold_tokens")
                     try:
-                        if int(threshold) != float(threshold):
+                        if int(threshold) != parsed:
                             raise ValueError
                     except (TypeError, ValueError, OverflowError) as e:
                         raise ValueError(f"{label}.threshold_tokens 必须是非负整数") from e
@@ -234,9 +238,11 @@ class WebApiMixin:
     query_usage_grouped: Any
     query_usage_cost_rows: Any
     query_supplements: Any
+    sum_supplement_tokens: Callable[..., Awaitable[tuple[int, int, int]]]
     query_user_token_total: Any
     query_user_cost_total: Any
     query_usage_timeseries: Any
+    query_usage_cost_timeseries: Callable[..., Awaitable[list[dict[str, Any]]]]
     query_cache_events: Any
     cleanup_old_supplements: Any
     delete_supplements_by_provider: Any
@@ -1723,10 +1729,10 @@ class WebApiMixin:
             # 卡片却误显示"无内置匹配"的问题。
             for p in provider_models:
                 try:
-                    candidates = p.get("candidates") or []
+                    model_candidates = p.get("candidates") or []
                     model = p.get("model") or ""
                     pid = p.get("id") or ""
-                    tried = [model] + [c for c in candidates if c and c != model]
+                    tried = [model] + [c for c in model_candidates if c and c != model]
                     for m in runtime_models.get(pid, []):
                         if m and m not in tried:
                             tried.append(m)
@@ -1869,7 +1875,7 @@ class WebApiMixin:
     def _pricing_data_dir(self) -> str:
         return getattr(self, "_data_dir", None) or str(self.get_data_dir())
 
-    def _provider_cfg_fn(self):
+    def _provider_cfg_fn(self) -> ProviderCfgFn:
         """构建 ``provider_id → 合并后的 provider 配置``回调（供 New API 源解析 api_base/key）。
 
         委托 :func:`price_sources.merged_provider_config`：>=4.25.5 按
@@ -1907,7 +1913,7 @@ class WebApiMixin:
             "expr": (p.expr or "")[:120] if p.mode == "tiered_expr" else "",
         }
 
-    async def _load_catalog(self):
+    async def _load_catalog(self) -> PriceCatalog:
         """加载价格目录（异步 + 按文件 stat 缓存）。
 
         目录可达数 MB，同步解析会阻塞事件循环，且此前每个请求都全量重读。

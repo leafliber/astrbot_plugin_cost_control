@@ -33,9 +33,12 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .config import get_enabled_price_sources, get_pricing
+
+if TYPE_CHECKING:
+    from astrbot.api.star import Context
 
 # 生产环境经 root logger 汇入 astrbot/loguru；测试经 caplog 可捕获。
 logger = logging.getLogger("cost_control.cost")
@@ -445,8 +448,8 @@ def catalog_field_values(price: dict[str, Any]) -> dict[str, Any]:
 def _catalog_context_tier_to_rule(tier: dict[str, Any]) -> dict[str, Any] | None:
     """将 catalog context tier 转为 per_tier 的用户规则字段。"""
     try:
-        threshold = int(tier.get("threshold_tokens"))
-    except (TypeError, ValueError):
+        threshold = int(tier["threshold_tokens"])
+    except (KeyError, TypeError, ValueError, OverflowError):
         return None
     return {"threshold_tokens": threshold, **catalog_field_values(tier)}
 
@@ -469,7 +472,7 @@ def _catalog_service_tier_to_rule(
         base_value = base.get(field)
         if value is None:
             continue
-        if base_value in (None, 0):
+        if base_value is None or base_value == 0:
             # 免费或缺失的基础字段无法用除法换算倍率，但付费服务档的绝对价
             # 仍必须保留，不能因为分母为 0 就把该档也按免费算。
             out[field] = value
@@ -580,12 +583,12 @@ def _inherit_per_token(
     configured = rule.get("configured")
     if not isinstance(configured, dict):
         return rule
-    fallback = _fallback_per_token(provider_id, model, pricing)
+    fallback = _fallback_per_token(provider_id, model, pricing) or {}
     out = dict(rule)
     for f in _PER_TOKEN_FIELDS:
         if configured.get(f) and out.get(f) is not None:
             continue  # 用户显式提供
-        fb = fallback.get(f) if isinstance(fallback, dict) else None
+        fb = fallback.get(f)
         if fb is not None:
             out[f] = _inherited_price(fb, fallback, out, pricing)
         elif f != "cache_creation":
@@ -643,8 +646,8 @@ def _cost_per_token(usage: dict[str, Any], rule: dict[str, Any]) -> float:
 
 def _tier_field_prices(usage: dict[str, Any], rule: dict[str, Any]) -> dict[str, Any]:
     """per_tier 当前生效字段价：base ⊕ context tier（阈值升序取最后 ``len > threshold``）。"""
-    base = rule.get("base") if isinstance(rule.get("base"), dict) else {}
-    prices: dict[str, Any] = dict(base)
+    base = rule.get("base")
+    prices: dict[str, Any] = dict(base) if isinstance(base, dict) else {}
     total_in = (
         int(usage.get("token_input_other", 0) or 0)
         + int(usage.get("token_input_cached", 0) or 0)
@@ -668,12 +671,12 @@ def _cost_per_tier(usage: dict[str, Any], rule: dict[str, Any]) -> float:
     prices = _tier_field_prices(usage, rule)
     # service tier 倍率：兼容旧扁平 billing_context.service_tier 与新 params 嵌套形态。
     ctx = usage.get("billing_context")
-    ctx_params = (
-        ctx.get("params") if isinstance(ctx, dict) and isinstance(ctx.get("params"), dict) else {}
-    )
+    if not isinstance(ctx, dict):
+        ctx = {}
+    ctx_params = ctx.get("params")
     svc = (
-        ctx_params.get("service_tier")
-        or (ctx.get("service_tier") if isinstance(ctx, dict) else None)
+        (ctx_params.get("service_tier") if isinstance(ctx_params, dict) else None)
+        or ctx.get("service_tier")
         or usage.get("service_tier")
     )
     if svc:
@@ -1016,6 +1019,9 @@ def compute_cost_grouped_in_main(
 class CostMixin:
     """按生效定价计算 USD 成本的 Mixin。"""
 
+    context: Context
+    _pricing_runtime_cache: dict[str, Any] | None = None
+
     def invalidate_pricing_cache(self, reason: str = "unspecified") -> None:
         """使运行时定价快照失效；同步和配置写入路径必须调用。"""
         self._pricing_runtime_cache = None
@@ -1028,7 +1034,7 @@ class CostMixin:
         ``provider_clusters`` 供 :func:`_apply_cluster_multiplier` 套用聚类倍率；
         目录不可用或损坏时降级为空（仅靠 defaults/user），保证成本计算永不被打断。
         """
-        cached = getattr(self, "_pricing_runtime_cache", None)
+        cached = self._pricing_runtime_cache
         if isinstance(cached, dict):
             logger.debug("[cost_control] 运行时定价缓存命中")
             return cached
