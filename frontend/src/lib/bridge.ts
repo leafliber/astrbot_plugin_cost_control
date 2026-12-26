@@ -1,4 +1,4 @@
-// Bridge SDK 封装：window.AstrBotPluginPage 由 dashboard 注入，经父级 SPA 代发
+// Bridge SDK 优先使用新版 AstrBotPluginView，兼容旧版 AstrBotPluginPage。由父级 SPA 代发
 // REST（自动补 /api/plug/<pluginName>/ 前缀 + 带 dashboard JWT）。
 
 export interface BridgeContext {
@@ -11,7 +11,7 @@ export interface BridgeContext {
 }
 
 export interface BridgePage {
-  ready(): Promise<void>;
+  ready(): Promise<BridgeContext | void>;
   getContext?(): BridgeContext | null;
   onContext?(fn: (ctx: BridgeContext) => void): void;
   apiGet(endpoint: string, params?: Record<string, unknown>): Promise<unknown>;
@@ -20,12 +20,14 @@ export interface BridgePage {
 
 declare global {
   interface Window {
+    AstrBotPluginView?: BridgePage;
     AstrBotPluginPage?: BridgePage;
   }
 }
 
 export function getBridge(): BridgePage | null {
-  return typeof window !== "undefined" ? window.AstrBotPluginPage ?? null : null;
+  if (typeof window === "undefined") return null;
+  return window.AstrBotPluginView ?? window.AstrBotPluginPage ?? null;
 }
 
 // 轮询等待 bridge 注入，超时返回 null（与原 app.js waitForBridge 行为一致）
@@ -76,6 +78,6 @@ function createDevMockBridge(): BridgePage {
   };
 }
 
-if (import.meta.env.DEV && typeof window !== "undefined" && !window.AstrBotPluginPage) {
-  window.AstrBotPluginPage = createDevMockBridge();
+if (import.meta.env.DEV && typeof window !== "undefined" && !getBridge()) {
+  window.AstrBotPluginView = createDevMockBridge();
 }

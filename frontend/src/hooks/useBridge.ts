@@ -25,7 +25,8 @@ export function useBridge(): BridgeState {
       }
       setPage(p);
       try {
-        await p.ready();
+        const initial = await p.ready();
+        if (initial && !cancelled) setCtx(initial);
       } catch {
         /* ready 失败也继续尝试调用 */
       }

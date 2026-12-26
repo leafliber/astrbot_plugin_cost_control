@@ -4,6 +4,21 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/),版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.5.0] - 2026-12-26
+
+### AstrBot 兼容性
+
+- 修复 AstrBot 4.30 加载管理面板时的元数据校验错误。面板采用新版 `views` 声明和 Bridge SDK，同时保留旧版 `pages` 入口。最低支持版本仍为 AstrBot 4.25.5。
+- 预算、报表、趋势和清理操作兼容新版请求记录与旧版历史表。没有实际用量的失败或中止请求不计按次费用。
+- 在 AstrBot 4.30 上按实际使用的提供商和模型核算多步工具调用及回退请求，避免把同会话的后台插件调用算入当前用户的请求。
+
+### 管理面板与诊断
+
+- 总览增加插件成本与缓存命中率排行，明细支持按插件聚合。旧版无插件标识的记录单列为「旧版未归属」。`/cost` 仍只显示当前会话。
+- 缓存诊断按适配器生成工具签名，长提示词优先显示实际变更，缩短新增的工具快照。历史记录保持原样。
+- 设置中可调整图片归因估值，默认每张 85 Token，仅影响归因展示。
+- 优化 SQLite 连接池和近期记录查询，沿用旧库时间格式。修复 37 个 mypy 类型错误，补充跨版本回归测试。
+
 ## [0.4.1] - 2026-09-12
 
 **全面审查修复版本**：修复覆盖入口钩子、计费、预算、存储、报表、Web API 与前端面板的 51 项一致性缺陷，完整问题清单及验证边界见 [AUDIT.md](AUDIT.md)；同版本包含峰谷分时定价层，安装要求统一为 AstrBot >=4.25.5。
@@ -298,8 +313,9 @@
 - 开发工具链:`uv` + `ruff` + `pytest` + `mypy`。
 
 [0.1.0]: https://github.com/leafliber/astrbot_plugin_cost_control/releases/tag/v0.1.0
-[0.2.0]: https://github.com/leafliber/astrbot_plugin_cost_control/releases/tag/v0.2.0
+[0.2.0]: https://github.com/leafliber/astrbot_plugin_cost_control/releases/tag/0.2.0
 [0.2.1]: https://github.com/leafliber/astrbot_plugin_cost_control/releases/tag/v0.2.1
-[0.3.0]: https://github.com/leafliber/astrbot_plugin_cost_control/releases/tag/v0.3.0
-[0.4.0]: https://github.com/leafliber/astrbot_plugin_cost_control/releases/tag/v0.4.0
-[0.4.1]: https://github.com/leafliber/astrbot_plugin_cost_control/releases/tag/v0.4.1
+[0.3.0]: https://github.com/leafliber/astrbot_plugin_cost_control/releases/tag/0.3.0
+[0.4.0]: https://github.com/leafliber/astrbot_plugin_cost_control/releases/tag/0.4.0
+[0.4.1]: https://github.com/leafliber/astrbot_plugin_cost_control/commit/2b53332e691fd22d959d680833bc93b1785c62f7
+[0.5.0]: https://github.com/leafliber/astrbot_plugin_cost_control/releases/tag/0.5.0

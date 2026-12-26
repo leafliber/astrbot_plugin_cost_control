@@ -205,7 +205,7 @@ Token 成本控制通过 **用量采集 + 多源定价 + 五维预算 + 缓存�
    https://github.com/leafliber/astrbot_plugin_cost_control
    ```
 
-3. 也可以将本仓库目录放入 AstrBot 的 `data/plugins/`；
+3. 也可以从 [GitHub Releases](https://github.com/leafliber/astrbot_plugin_cost_control/releases/latest) 下载 `astrbot_plugin_cost_control.zip`，在插件管理中上传安装，或将解压后的插件目录放入 `data/plugins/`；
 4. 重启 AstrBot，或在插件管理中重载本插件。
 
 ### 安装后建议
@@ -460,7 +460,7 @@ uv run pytest
 uv run mypy cost_control
 ```
 
-Plugin Page 前端使用 React + Vite + TypeScript，源码位于 `frontend/`，构建产物输出到 `pages/dashboard/`：
+管理面板使用 React、Vite、TypeScript 和 Recharts。前端源码位于 `frontend/`，构建时生成 `views/dashboard/` 并同步到旧版 AstrBot 使用的 `pages/dashboard/`。提交前请一并更新这两处产物。
 
 ```bash
 cd frontend

@@ -3,6 +3,10 @@ import type { IndexHtmlTransformContext } from "vite";
 import react from "@vitejs/plugin-react";
 import { fileURLToPath, URL } from "node:url";
 import { createHash } from "node:crypto";
+import { cpSync } from "node:fs";
+
+const viewDir = fileURLToPath(new URL("../views/dashboard", import.meta.url));
+const legacyDir = fileURLToPath(new URL("../pages/dashboard", import.meta.url));
 
 function preserveBridgeSdk() {
   const BRIDGE = "/api/plugin/page/bridge-sdk.js";
@@ -15,7 +19,7 @@ function preserveBridgeSdk() {
       handler(html: string, ctx: IndexHtmlTransformContext) {
         // 让产物与原 app.js 版格式一致：
         // 1) 去掉 Vite 生成的 "./" 前缀（dashboard 重写相对路径资源引用，原版用 "app.js"/"style.css"）；
-        // 2) 把 app.js module script 移到 bridge 标签之后，保证 window.AstrBotPluginPage
+        // 2) 把 app.js module script 移到 bridge 标签之后，保证宿主 SDK
         //    在 React bundle 执行前就绪（module script defer，文本顺序即执行顺序）。
         let out = html;
         // cache-bust 取产物内容 hash：内容不变则 ?v= 稳定（不产生幽灵 diff），
@@ -46,7 +50,7 @@ function preserveBridgeSdk() {
             `<body>\n    <script src="${BRIDGE}"></script>\n    ${appScript}`,
           );
         }
-        return out;
+        return out.replace(/^[ \t]+$/gm, "");
       },
     },
   };
@@ -55,9 +59,19 @@ function preserveBridgeSdk() {
 export default defineConfig({
   root: fileURLToPath(new URL(".", import.meta.url)),
   base: "./",
-  plugins: [react(), preserveBridgeSdk()],
+  plugins: [
+    react(),
+    preserveBridgeSdk(),
+    {
+      name: "legacy-plugin-page",
+      // 旧版 AstrBot 仅扫描 pages/。只镜像正式构建，保留自定义 outDir 的隔离性。
+      writeBundle({ dir }) {
+        if (dir === viewDir) cpSync(viewDir, legacyDir, { recursive: true });
+      },
+    },
+  ],
   build: {
-    outDir: fileURLToPath(new URL("../pages/dashboard", import.meta.url)),
+    outDir: viewDir,
     emptyOutDir: true,
     assetsDir: ".",
     target: "esnext",

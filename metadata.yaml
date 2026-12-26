@@ -1,11 +1,26 @@
 name: astrbot_plugin_cost_control
 desc: 细粒度 token 预算监控、超预算提醒、缓存破坏诊断、提示词优化与全数据可视化
 short_desc: Token 成本监控与优化
-version: 0.4.1
+version: "0.5.0"
 author: Leafiber
 repo: "https://github.com/leafliber/astrbot_plugin_cost_control"
 display_name: Token成本控制
+category: utility
+tags:
+  - Token
+  - 成本控制
+  - 预算
+  - 缓存
+links:
+  documentation: https://github.com/leafliber/astrbot_plugin_cost_control#readme
+  issues: https://github.com/leafliber/astrbot_plugin_cost_control/issues
 astrbot_version: ">=4.25.5"
+views:
+  - name: dashboard
+    target: plugin_page
+    title: 成本控制面板
+    description: 查看模型和插件用量、诊断缓存命中情况、管理定价与预算。
+# 保留仅识别 pages 的旧版 AstrBot 入口。
 pages:
   - name: dashboard
     title: 成本控制面板

@@ -11,6 +11,18 @@ const { outputFiles } = await build({
 });
 const { api } = await import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString("base64")}`);
 
+test("dashboard prefers the current view bridge when both SDK names exist", async () => {
+  globalThis.window = {
+    AstrBotPluginView: { apiGet: async () => ({ success: true, data: { cost: 1 } }) },
+    AstrBotPluginPage: { apiGet: async () => assert.fail("legacy bridge used") },
+  };
+  try {
+    assert.deepEqual(await api.getOverview("daily"), { cost: 1 });
+  } finally {
+    delete globalThis.window;
+  }
+});
+
 test("confirmed purge sends the required server confirmation", async () => {
   const calls = [];
   globalThis.window = {

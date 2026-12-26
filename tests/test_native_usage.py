@@ -1,5 +1,6 @@
 """用真实宿主模型和隔离的 SQLite 库验证 4.30 升级前后的统计。"""
 
+import tomllib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,9 +28,16 @@ def test_dashboard_metadata():
     root = Path(__file__).resolve().parents[1]
     meta = PluginManager._load_plugin_metadata(str(root))
     assert meta.name == "astrbot_plugin_cost_control"
-    assert (root / "pages/dashboard/index.html").is_file()
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert meta.version == project["version"]
+    assert f"astrbot{meta.astrbot_version}" in project["dependencies"]
     if hasattr(meta, "views"):
-        assert any(view.name == "dashboard" for view in meta.views)
+        assert [(v.name, v.target) for v in meta.views] == [("dashboard", "plugin_page")]
+    else:
+        assert [page["name"] for page in meta.pages] == ["dashboard"]
+    for asset in ("index.html", "app.js", "style.css"):
+        view = (root / "views/dashboard" / asset).read_bytes()
+        assert view and view == (root / "pages/dashboard" / asset).read_bytes()
 
 
 class _Host(
