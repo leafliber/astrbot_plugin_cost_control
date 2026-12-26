@@ -112,6 +112,40 @@ def _safe_row_cost_in_main(
         return 0.0
 
 
+def build_plugin_leaderboard_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """汇总已按提供商、模型和请求时间计价的行。命中率按输入量加权。"""
+    groups: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        key = row["plugin_id"]
+        item = groups.setdefault(
+            key,
+            {
+                "key": key,
+                "count": 0,
+                "token_input_other": 0,
+                "token_input_cached": 0,
+                "token_output": 0,
+                "cost": 0.0,
+            },
+        )
+        for field in ("count", "token_input_other", "token_input_cached", "token_output", "cost"):
+            item[field] += row[field]
+
+    total_cost = sum(item["cost"] for item in groups.values())
+    for item in groups.values():
+        inputs = item["token_input_other"] + item["token_input_cached"]
+        item["tokens"] = inputs + item["token_output"]
+        item["cache_hit_rate"] = (
+            round(item["token_input_cached"] * 100 / inputs, 1) if inputs else None
+        )
+        item["cost_pct"] = round(item["cost"] * 100 / total_cost, 1) if total_cost else 0.0
+        item["cost"] = round(item["cost"], 6)
+    total_tokens = sum(item["tokens"] for item in groups.values())
+    for item in groups.values():
+        item["pct"] = round(item["tokens"] * 100 / total_tokens, 1) if total_tokens else 0.0
+    return sorted(groups.values(), key=lambda x: (-x["cost"], -x["tokens"], -x["count"], x["key"]))
+
+
 def _aggregate_supplements(
     sups: list[Any],
     pricing: dict[str, Any] | None = None,
@@ -251,14 +285,18 @@ class AnalyticsMixin:
     # 兄弟 Mixin 提供。
     query_usage: Any
     query_usage_grouped: Any
+    query_usage_cost_rows: Any
     query_supplements: Any
     get_pricing: Any
 
-    async def build_report(self, *, window: str = "daily") -> dict[str, Any]:
+    async def build_report(
+        self, *, window: str = "daily", include_plugins: bool = False
+    ) -> dict[str, Any]:
         """构建指定时间窗的用量 / 成本 / 缓存 / 归因综合报表。
 
         Args:
             window: ``"daily"`` / ``"weekly"`` / ``"monthly"``。
+            include_plugins: 仅管理面板请求插件排行，聊天和 AI 诊断保持原有范围。
 
         Returns:
             报表 dict，含 ``window`` / ``start`` / ``end`` / ``usage`` /
@@ -292,7 +330,9 @@ class AnalyticsMixin:
         }
         try:
             usage = await self.query_usage(start=start, end=now)
-            rows = await self.query_usage_cost_rows(pricing, start=start, end=now)
+            rows = await self.query_usage_cost_rows(
+                pricing, start=start, end=now, group_by_plugin=include_plugins
+            )
             # 按 model 二次聚合（同模型可能由多个 provider 提供、不同价）
             model_agg: dict[str, dict[str, Any]] = {}
             for r in rows:
@@ -309,7 +349,10 @@ class AnalyticsMixin:
                 )
                 m["tokens"] += toks
                 # 单行失败按 0 计（见 _safe_row_cost_in_main），不让坏记录打挂整份报表。
-                m["cost"] += _safe_row_cost_in_main(r, pricing, main_cur, rates)
+                cost = _safe_row_cost_in_main(r, pricing, main_cur, rates)
+                m["cost"] += cost
+                if include_plugins:
+                    r["cost"] = cost
             cost_by_model = [{**m, "cost": round(float(m["cost"]), 6)} for m in model_agg.values()]
             cost_by_model.sort(key=lambda m: m["cost"], reverse=True)
             total_cost = round(sum(m["cost"] for m in cost_by_model), 6)
@@ -324,6 +367,11 @@ class AnalyticsMixin:
                 "usage": usage,
                 "cost": total_cost,
                 "cost_by_model": cost_by_model,
+                **(
+                    {"cost_by_plugin": build_plugin_leaderboard_rows(rows)}
+                    if include_plugins
+                    else {}
+                ),
                 "cache_hit_rate": agg["cache_hit_rate"],
                 "cache_samples": agg["cache_samples"],
                 "avg_injection": agg["avg_injection"],

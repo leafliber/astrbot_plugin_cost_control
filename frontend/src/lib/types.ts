@@ -23,6 +23,14 @@ export interface TopSession {
   cost?: number;
 }
 
+export interface PluginLeaderboardItem extends RecordsAggregateGroup {
+  token_input_other: number;
+  token_input_cached: number;
+  token_output: number;
+  cache_hit_rate: number | null;
+  cost_pct: number;
+}
+
 export interface OverviewReport {
   cost?: number;
   usage?: Usage;
@@ -31,6 +39,7 @@ export interface OverviewReport {
   avg_injection?: number;
   injection_samples?: number;
   cost_by_model?: CostByModel[];
+  cost_by_plugin?: PluginLeaderboardItem[];
   top_sessions?: TopSession[];
   top_sessions_by_cost?: TopSession[];
 }
@@ -111,6 +120,8 @@ export interface RecordsAggregateGroup {
   key: string;
   count: number;
   tokens: number;
+  cache_hit_rate?: number | null;
+  cost_pct?: number;
   cost: number;
   pct: number;
 }

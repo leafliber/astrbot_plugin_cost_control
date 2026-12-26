@@ -55,9 +55,10 @@ async def usage_rows(
     model: str | None,
     start: datetime | None,
     end: datetime | None,
+    include_plugin: bool = False,
 ) -> Any:
     """原生统计从 4.30 起只写新表。筛选在各表内完成，以复用现有索引。"""
-    from sqlalchemy import func, select, union_all
+    from sqlalchemy import func, literal, select, union_all
 
     queries = []
     for stat in await _stat_models(session):
@@ -73,7 +74,16 @@ async def usage_rows(
             func.coalesce(stat.token_input_cached, 0).label("token_input_cached"),
             func.coalesce(stat.token_output, 0).label("token_output"),
         )
-        if stat.__tablename__ == "chat_request_stats":
+        is_chat = stat.__tablename__ == "chat_request_stats"
+        if include_plugin:
+            # 旧表没有记录调用来源，不能把升级前的历史用量归给核心对话。
+            plugin = (
+                func.coalesce(func.nullif(func.trim(stat.plugin_id), ""), "<core>")
+                if is_chat
+                else literal("<legacy>")
+            )
+            query = query.add_columns(plugin.label("plugin_id"))
+        if is_chat:
             query = query.where(_has_usage(stat))
         if umo:
             query = query.where(stat.umo == umo)

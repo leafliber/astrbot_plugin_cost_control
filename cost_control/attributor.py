@@ -33,17 +33,28 @@ from typing import Any
 
 from astrbot.api.provider import ProviderRequest
 
-from .config import get_config
+from .config import CONFIG_DEFAULTS, get_config
 
-# 非文本块的固定 token 估值（与 ``_content_tokens`` 中多模态块的估值保持一致）。
-IMAGE_TOKEN_EST = 85
+# 仅用于上下文占比估算，计费继续使用宿主记录的实际 Token。
+IMAGE_TOKEN_EST = CONFIG_DEFAULTS["attribution"]["image_token_estimate"]
 AUDIO_TOKEN_EST = 200
 
-# 估算说明：展示端（命令 / Web API / 前端）统一引用，确保算法口径一致。
-ESTIMATION_NOTE = (
-    "token 估算（CJK ≈ 0.6/字、ASCII ≈ 0.25/字；图片 ≈ 85、音频 ≈ 200），"
-    "基于归因样本，仅供组件占比参考。"
-)
+
+def image_token_estimate(cfg: dict[str, Any] | None) -> int:
+    attr = get_config(cfg, "attribution", {}) or {}
+    raw = attr.get("image_token_estimate") if isinstance(attr, dict) else None
+    try:
+        value = int(raw) if raw is not None and not isinstance(raw, bool) else 0
+    except (TypeError, ValueError, OverflowError):
+        return IMAGE_TOKEN_EST
+    return value if value > 0 else IMAGE_TOKEN_EST
+
+
+def estimation_note(cfg: dict[str, Any] | None) -> str:
+    return (
+        f"token 估算（CJK ≈ 0.6/字、ASCII ≈ 0.25/字、图片当前估值 ≈ {image_token_estimate(cfg)}、"
+        f"音频 ≈ {AUDIO_TOKEN_EST}），基于归因样本，仅供组件占比参考。"
+    )
 
 
 def _str_tokens(s: str) -> int:
@@ -62,13 +73,13 @@ def _str_tokens(s: str) -> int:
     return max(1, int(cjk * 0.6 + other * 0.25))
 
 
-def _content_tokens(content: Any) -> int:
+def _content_tokens(content: Any, *, image_token_est: int = IMAGE_TOKEN_EST) -> int:
     """估算一条 message 的 ``content`` token（纯函数）。
 
     ``content`` 可为 str 或多模态 ``list[dict]``（每项含 ``type``）：
     - ``text``：按文本估算
     - ``think``：按思考文本估算
-    - ``image_url`` / ``audio_url``：给固定估值（图像 ~85，音频 ~200）
+    - ``image_url`` / ``audio_url``：图片按配置估算（默认 85），音频按 200 估算
     其它类型按其 repr 文本粗估。
     """
     if content is None:
@@ -86,45 +97,51 @@ def _content_tokens(content: Any) -> int:
                 total += _str_tokens(str(part.get("text", "")))
             elif ptype == "think":
                 total += _str_tokens(str(part.get("think", "")))
-            elif ptype in ("image_url", "input_audio", "audio_url"):
-                total += IMAGE_TOKEN_EST if ptype == "image_url" else AUDIO_TOKEN_EST
+            elif ptype == "image_url":
+                total += image_token_est
+            elif ptype in ("input_audio", "audio_url"):
+                total += AUDIO_TOKEN_EST
             else:
                 total += _str_tokens(str(part))
         return total
     return _str_tokens(str(content))
 
 
-def _content_part_tokens(part: Any) -> int:
+def _content_part_tokens(part: Any, *, image_token_est: int = IMAGE_TOKEN_EST) -> int:
     """估算一个 ``ContentPart`` 对象的 token（纯函数，duck-typing）。
 
     覆盖所有块类型，包括非文本块：
     - ``text``：按 ``.text`` 文本估算
     - ``think``：按 ``.think`` 文本估算
-    - ``image_url``：固定估值 ``IMAGE_TOKEN_EST``
+    - ``image_url``：按配置估算图片用量（默认 85）
     - ``audio_url``：固定估值 ``AUDIO_TOKEN_EST``
     - dict：回退到 ``_content_tokens``（已处理多模态 dict）
     - 其它：按 repr 文本粗估（截断 2000 字符防膨胀）
     """
     if isinstance(part, dict):
-        return _content_tokens([part])
+        return _content_tokens([part], image_token_est=image_token_est)
     ptype = getattr(part, "type", None)
     if ptype == "text":
         return _str_tokens(getattr(part, "text", "") or "")
     if ptype == "think":
         return _str_tokens(getattr(part, "think", "") or "")
     if ptype == "image_url":
-        return IMAGE_TOKEN_EST
+        return image_token_est
     if ptype == "audio_url":
         return AUDIO_TOKEN_EST
     return _str_tokens(str(part)[:2000])
 
 
-def estimate_tokens(messages: list[dict[str, Any]]) -> int:
+def estimate_tokens(
+    messages: list[dict[str, Any]],
+    *,
+    image_token_est: int = IMAGE_TOKEN_EST,
+) -> int:
     """估算 OpenAI messages 列表的总 token（纯函数，供测试）。"""
     total = 0
     for m in messages or []:
         if isinstance(m, dict):
-            total += _content_tokens(m.get("content"))
+            total += _content_tokens(m.get("content"), image_token_est=image_token_est)
             if m.get("tool_calls"):
                 total += _str_tokens(json.dumps(m["tool_calls"], ensure_ascii=False, default=str))
             # role 开销忽略不计
@@ -209,7 +226,9 @@ class AttributorMixin:
 
     def estimate_tokens(self, messages: list[dict[str, Any]]) -> int:
         """估算消息列表 token（Mixin 暴露口，转调纯函数）。"""
-        return estimate_tokens(messages)
+        return estimate_tokens(
+            messages, image_token_est=image_token_estimate(getattr(self, "cfg", None))
+        )
 
     def snapshot_context(self, req: ProviderRequest) -> dict[str, int]:
         """对 ``ProviderRequest`` 分组件估算 token 快照。
@@ -226,18 +245,19 @@ class AttributorMixin:
             任何异常降级为全零。
         """
         try:
+            img_est = image_token_estimate(getattr(self, "cfg", None))
             system = _str_tokens(getattr(req, "system_prompt", "") or "")
             tools = _tool_tokens(getattr(req, "func_tool", None))
             contexts = list(getattr(req, "contexts", None) or [])
-            history = estimate_tokens(contexts)
+            history = estimate_tokens(contexts, image_token_est=img_est)
             # user = prompt 文本 + 媒体块（图片 / 音频），均为用户原始发言
             user = _str_tokens(getattr(req, "prompt", "") or "")
-            user += len(getattr(req, "image_urls", None) or []) * IMAGE_TOKEN_EST
+            user += len(getattr(req, "image_urls", None) or []) * img_est
             user += len(getattr(req, "audio_urls", None) or []) * AUDIO_TOKEN_EST
             # extra = 插件注入的额外内容块（所有类型，含非文本）
             extra = 0
             for p in getattr(req, "extra_user_content_parts", None) or []:
-                extra += _content_part_tokens(p)
+                extra += _content_part_tokens(p, image_token_est=img_est)
             return {
                 "system": system,
                 "tools": tools,

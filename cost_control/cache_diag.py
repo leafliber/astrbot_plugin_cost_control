@@ -33,12 +33,41 @@ from .config import get_config
 
 
 def _hash_text(s: Any) -> str:
-    """对文本取确定性短 hash（md5 前 8 位），用于跨轮对比（纯函数）。"""
+    """对文本取确定性短 hash（SHA-256 前 16 位），用于跨轮对比（纯函数）。"""
     try:
         text = json.dumps(s, ensure_ascii=False, sort_keys=True, default=str)
         return hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()[:16]
     except Exception:
         return ""
+
+
+def _tool_schema(func_tool: Any, provider_type: str | None) -> Any:
+    """按宿主适配器生成缓存签名。经 OpenAI 兼容接口调用的模型也使用 OpenAI 格式。"""
+    method = {
+        "googlegenai_chat_completion": "google_schema",
+        "anthropic_chat_completion": "anthropic_schema",
+    }.get(provider_type or "", "openai_schema")
+    for name in dict.fromkeys((method, "openai_schema")):
+        schema = getattr(func_tool, name, None)
+        if callable(schema):
+            try:
+                return schema()
+            except Exception:
+                continue
+    try:
+        tools = iter(func_tool or [])
+    except TypeError:
+        return []
+    return [
+        t
+        if isinstance(t, dict)
+        else {
+            "name": getattr(t, "name", ""),
+            "description": getattr(t, "description", ""),
+            "parameters": getattr(t, "parameters", {}),
+        }
+        for t in tools
+    ]
 
 
 def _format_tools(func_tool: Any) -> str:
@@ -103,71 +132,70 @@ def _summarize(sig: dict[str, Any]) -> dict[str, Any]:
 def _line_diff(
     old: Any,
     new: Any,
-    max_lines: int = 150,
-    max_line_len: int = 200,
+    max_lines: int = 40,
+    max_line_len: int = 160,
+    *,
+    context_lines: int = 2,
 ) -> list[dict[str, str]] | None:
-    """对两段文本做行级 diff，返回 git 风格行列表（纯函数）。
-
-    返回 ``[{"op": "+" | "-" | " ", "text": line}, ...]``：``+`` 新增、``-``
-    删除、``" "`` 上下文。任一输入为空、无增删行或出错时返回 ``None``（前端据此
-    不渲染 diff 块）。超过 ``max_lines`` 截断并追加一条提示行，避免落库 payload 失控。
-    单行超过 ``max_line_len`` 截断并追加 ``…``，防止超长行撑破 UI。
-    """
-    try:
-        o = str(old or "")
-        n = str(new or "")
-        if not o or not n:
-            return None
-        out: list[dict[str, str]] = []
-        for line in difflib.ndiff(o.splitlines(), n.splitlines()):
-            raw = line.rstrip("\n")
-            if not raw or raw.startswith("?"):  # ? 是 ndiff 行内提示行，跳过
-                continue
-            op = raw[0]
-            text = raw[2:] if len(raw) >= 2 else ""
-            if len(text) > max_line_len:
-                text = text[:max_line_len] + "…"
-            if op == "+":
-                out.append({"op": "+", "text": text})
-            elif op == "-":
-                out.append({"op": "-", "text": text})
-            else:
-                out.append({"op": " ", "text": text})
-        if not any(d["op"] != " " for d in out):
-            return None
-        total = len(out)
-        if total > max_lines:
-            # 截断口径：优先保住**非上下文行**（真正的增删），再用上下文行补足。
-            #
-            # 原实现是 out[:max_lines]，即机械保留前 N 行。而插件注入类改动
-            # 绝大多数发生在 system prompt 的**末尾**（插件 on_llm_request 钩子
-            # 跑在核心人格注入之后，append 必然落在尾部），system prompt 又有
-            # 200+ 行 —— 前 max_lines 行全是稳定上下文，真变更整段被丢掉，
-            # 界面上只剩一句"（已截断，共 N 行 diff）"。
-            #
-            # 现实现：变更行全保留（放不下时按出现顺序取前 max_lines 条），
-            # 剩余额度用于取每个变更点前后各 2 行上下文，仍不够则从头部补。
-            # 输出维持原文顺序，不重排。
-            changed_idx = [i for i, d in enumerate(out) if d["op"] != " "]
-            if len(changed_idx) > max_lines:
-                keep = set(changed_idx[:max_lines])
-            else:
-                keep = set(changed_idx)
-                for i in changed_idx:
-                    for j in (i - 2, i - 1, i + 1, i + 2):
-                        if len(keep) >= max_lines:
-                            break
-                        if 0 <= j < total:
-                            keep.add(j)
-                for i in range(total):
-                    if len(keep) >= max_lines:
-                        break
-                    keep.add(i)
-            out = [out[i] for i in sorted(keep)]
-            out.append({"op": " ", "text": f"…（已截断，共 {total} 行 diff）"})
-        return out
-    except Exception:
+    """仅保留变更附近的上下文。行数超限时先保留增删行，再按原顺序输出。"""
+    if not old or not new or old == new or max_lines <= 0:
         return None
+    before, after = str(old).splitlines(), str(new).splitlines()
+    matcher = difflib.SequenceMatcher(None, before, after)
+    lines: list[tuple[str, str]] = []
+    for group in matcher.get_grouped_opcodes(context_lines):
+        for tag, i, j, a, b in group:
+            if tag == "equal":
+                lines.extend((" ", text) for text in before[i:j])
+            else:
+                lines.extend(("-", text) for text in before[i:j])
+                lines.extend(("+", text) for text in after[a:b])
+    if not lines:
+        return None
+    total = len(lines)
+    if total > max_lines:
+        changed = [i for i, (op, _) in enumerate(lines) if op != " "]
+        if len(changed) > max_lines:
+            # 大段替换也要保留末尾的插件注入内容。
+            half = max_lines // 2
+            keep = changed[:half] + changed[-(max_lines - half) :]
+        else:
+            context = [i for i, (op, _) in enumerate(lines) if op == " "]
+            keep = changed + context[: max_lines - len(changed)]
+        lines = [lines[i] for i in sorted(keep)]
+        lines.append((" ", f"…（已截断，共 {total} 行 diff）"))
+    return [
+        {"op": op, "text": text if len(text) <= max_line_len else text[:max_line_len] + "…"}
+        for op, text in lines
+    ]
+
+
+def _tools_preview(old: str, new: str, limit: int = 1024) -> tuple[str, str, str]:
+    """小列表保留前后快照。大列表只展示变化的工具，兼容已有面板的双栏展示。"""
+    if old == new:
+        return "", "", "工具签名变化，可见的名称和参数摘要相同"
+    if max(len(old), len(new)) <= limit:
+        return old, new, "工具定义变化，破坏缓存键"
+
+    def blocks(text: str) -> list[str]:
+        return ["[" + item for item in text.removeprefix("[").split("\n[")] if text else []
+
+    def preview(items: list[str]) -> str:
+        text = "\n".join(items)
+        if len(text) <= limit:
+            return text
+        half = (limit - 10) // 2
+        return text[:half] + "\n…（已截断）\n" + text[-half:]
+
+    left, right = blocks(old), blocks(new)
+    removed, added = set(left) - set(right), set(right) - set(left)
+    if not removed and not added:
+        return preview(left), preview(right), "工具顺序或重复次数变化"
+    return (
+        preview([t for t in left if t in removed]),
+        preview([t for t in right if t in added]),
+        "工具定义变化，仅显示有改动的工具",
+    )
 
 
 def hit_rate(
@@ -251,19 +279,16 @@ def diagnose_changes(
         if current.get("tools_hash") != last.get("tools_hash"):
             # 仅当至少一轮有 tools 才报（避免空对空误报）
             if current.get("tools_hash") or last.get("tools_hash"):
-                # 工具定义变更：直接带 before/after tools_text（_format_tools 产出），
-                # 前端做结构化 before→after 对比展示，不再用 git 风格 +/- diff。
-                ev_before = dict(before)
-                ev_before["tools_text"] = last.get("tools_text", "")
-                ev_after = dict(after)
-                ev_after["tools_text"] = current.get("tools_text", "")
+                old, new, detail = _tools_preview(
+                    last.get("tools_text") or "", current.get("tools_text") or ""
+                )
                 events.append(
                     {
                         "type": "tools_change",
                         "severity": "medium",
-                        "detail": "工具定义变化，破坏缓存键",
-                        "before": ev_before,
-                        "after": ev_after,
+                        "detail": detail,
+                        "before": {**before, "tools_text": old},
+                        "after": {**after, "tools_text": new},
                     }
                 )
 
@@ -321,7 +346,9 @@ class CacheDiagMixin:
         except (TypeError, ValueError):
             return 30.0
 
-    def _context_signature(self, req: ProviderRequest) -> dict[str, Any]:
+    def _context_signature(
+        self, req: ProviderRequest, *, provider_type: str | None = None
+    ) -> dict[str, Any]:
         """从 req 提取上下文签名（确定性 hash + 历史长度）。
 
         除 hash 外，额外保留 ``system_text`` / ``tools_text`` 原始文本——这两者只进
@@ -335,18 +362,7 @@ class CacheDiagMixin:
             contexts = list(getattr(req, "contexts", None) or [])
             contexts_hashes = [_hash_text(m) for m in contexts]
             # 展示文本会裁切长行且省略 enum/nested schema，不能用作完整缓存键。
-            schema = getattr(func_tool, "openai_schema", None)
-            if callable(schema):
-                tools_signature = schema()
-            else:
-                tools_signature = [
-                    t if isinstance(t, dict) else {
-                        "name": getattr(t, "name", ""),
-                        "description": getattr(t, "description", ""),
-                        "parameters": getattr(t, "parameters", {}),
-                    }
-                    for t in (func_tool or [])
-                ]
+            tools_signature = _tool_schema(func_tool, provider_type)
             return {
                 "system_hash": _hash_text(system) if system else "",
                 "tools_hash": _hash_text(tools_signature) if tools_signature else "",
@@ -365,7 +381,9 @@ class CacheDiagMixin:
                 "tools_text": "",
             }
 
-    async def run_cache_diag(self, req: ProviderRequest, umo: str) -> list[dict[str, Any]]:
+    async def run_cache_diag(
+        self, req: ProviderRequest, umo: str, *, provider_type: str | None = None
+    ) -> list[dict[str, Any]]:
         """对比上一轮上下文签名做四类诊断，事件落库。
 
         在 ``on_llm_request_tail`` 调用（此时 req 为最终态）。返回事件列表，同时
@@ -373,7 +391,7 @@ class CacheDiagMixin:
         """
         self.__init_cache_diag__()
         try:
-            current = self._context_signature(req)
+            current = self._context_signature(req, provider_type=provider_type)
             last = self._last_ctx.get(umo, {}) if umo else {}
             events = diagnose_changes(current, last, self._cache_diag_flags()) if last else []
             for ev in events:

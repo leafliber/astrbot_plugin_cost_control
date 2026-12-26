@@ -162,3 +162,28 @@ async def test_close_store_is_idempotent_and_prevents_late_reopening(store):
     assert store._session_maker is None
     with pytest.raises(RuntimeError, match="closed"):
         await store.save_supplement({"umo": "late-callback"})
+
+
+async def test_pool_config_and_recent_query_indexes(store):
+    from sqlalchemy import text
+
+    await store.init_store()
+    async with store._engine.connect() as first, store._engine.connect() as second:
+        for conn in (first, second):
+            assert (await conn.execute(text("PRAGMA journal_mode"))).scalar() == "wal"
+            assert (await conn.execute(text("PRAGMA synchronous"))).scalar() == 1
+            assert (await conn.execute(text("PRAGMA busy_timeout"))).scalar() == 30000
+        for table, field in (
+            ("cost_supplements", "umo"),
+            ("cost_supplements", "provider_id"),
+            ("cache_events", "umo"),
+        ):
+            rows = await first.execute(
+                text(
+                    f"EXPLAIN QUERY PLAN SELECT * FROM {table} WHERE {field} = 's' "
+                    "ORDER BY created_at DESC LIMIT 50"
+                )
+            )
+            plan = " ".join(str(row[3]) for row in rows)
+            assert f"ix_{table}_{field}_created_at" in plan
+            assert "TEMP B-TREE" not in plan

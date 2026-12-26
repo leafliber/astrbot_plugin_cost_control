@@ -8,6 +8,8 @@ from cost_control.attributor import (
     _content_tokens,
     _str_tokens,
     estimate_tokens,
+    estimation_note,
+    image_token_estimate,
 )
 
 
@@ -55,7 +57,21 @@ def test_content_tokens_multimodal():
         {"type": "image_url", "image_url": {"url": "x"}},
         {"type": "input_audio", "input_audio": {"data": "y"}},
     ]
-    assert _content_tokens(content) == _str_tokens("hello") + 85 + 200
+    assert _content_tokens(content) == _str_tokens("hello") + IMAGE_TOKEN_EST + AUDIO_TOKEN_EST
+
+
+def test_image_token_estimate_is_consistent_and_configurable():
+    assert IMAGE_TOKEN_EST == 85
+    for raw in (True, -1, 0, None, "bad"):
+        assert image_token_estimate({"attribution": {"image_token_estimate": raw}}) == 85
+    m = _mixin()
+    m.cfg = {"attribution": {"image_token_estimate": 512}}
+    part = {"type": "image_url", "image_url": {"url": "x"}}
+    messages = [{"role": "user", "content": [part, part]}]
+    snap = m.snapshot_context(_FakeReq(image_urls=["u"], contexts=messages, extra=[part]))
+    assert snap["user"] == snap["extra"] == 512
+    assert snap["history"] == m.estimate_tokens(messages) == 1024
+    assert "512" in estimation_note(m.cfg)
 
 
 def test_estimate_tokens_messages():

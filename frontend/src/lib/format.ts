@@ -112,3 +112,13 @@ export function windowToDays(w: Window | string): number {
 export function windowLabel(w: Window | string): string {
   return w === "monthly" ? "近 30 天" : w === "weekly" ? "近 7 天" : "今日";
 }
+
+export function pluginLabel(key: string): string {
+  if (key === "<core>") return "核心对话";
+  if (key === "<legacy>") return "旧版未归属";
+  return key;
+}
+
+export function pluginHitRate(rate?: number | null): string {
+  return rate == null ? "—" : rate.toFixed(1) + "%";
+}

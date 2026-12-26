@@ -20,7 +20,7 @@ from typing import Any
 
 from astrbot.api.event import AstrMessageEvent, filter
 
-from .attributor import ESTIMATION_NOTE
+from .attributor import estimation_note
 from .budget import _DIM_ORDER, day_window_start, get_budget_overrides, resolve_tz
 from .config import get_budgets_cost_currency, get_config
 from .cost import compute_row_cost_in_main
@@ -292,7 +292,7 @@ class CommandsMixin:
                 f"history +{injected.get('history', 0)} / "
                 f"extra +{injected.get('extra', 0)}）",
                 "",
-                ESTIMATION_NOTE,
+                estimation_note(getattr(self, "cfg", None)),
             ]
             yield event.plain_result("\n".join(lines))
         except Exception as e:

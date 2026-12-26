@@ -27,6 +27,7 @@ test("settings hydrates real field paths and saves only fields owned by the page
   const cfg = {
     enabled: true, currency_symbol: "$", refresh_time: "00:00", platforms: ["telegram_official"],
     alerts: { enabled: true, cooldown_seconds: 300, daily_report_time: "12:30", daily_report_to: ["old-session"] },
+    attribution: { image_token_estimate: 512 },
     schedule: { enable_daily_report: true, retain_days: 45 },
     budgets: { global_daily: 123 }, pricing: { provider: { input: 2 } },
     exchange_rates: { USD: 1, CNY: 7 },
@@ -44,6 +45,7 @@ test("settings hydrates real field paths and saves only fields owned by the page
   await act(async () => { root.render(React.createElement(SettingsView)); });
   const field = (label) => [...container.querySelectorAll(".set-field")]
     .find((element) => element.querySelector(".set-field-label")?.textContent === label);
+  assert.equal(field("每张图片估算 Token 数").querySelector("input").value, "512");
   assert.equal(field("日报推送时间").querySelector("input").value, "12:30");
   assert.equal(field("生效平台").querySelector("input").value, "telegram_official");
   assert.equal(field("主货币").querySelector("select").value, "USD");
@@ -57,6 +59,7 @@ test("settings hydrates real field paths and saves only fields owned by the page
   assert.equal(writes.length, 1);
   const [endpoint, payload] = writes[0];
   assert.equal(endpoint, "actions/save_config");
+  assert.equal(payload.attribution.image_token_estimate, 512);
   assert.deepEqual(payload.alerts.daily_report_to, ["new-session"]);
   assert.equal(payload.alerts.daily_report_time, "12:30");
   assert.deepEqual(payload.platforms, ["telegram_official"]);

@@ -188,7 +188,9 @@ class _CollectHost(SupplementMixin):
         self.context = SimpleNamespace(
             # 返回带 meta() 的 provider（id=prov, model=m），走真实定价匹配链路
             get_using_provider=lambda umo: SimpleNamespace(
-                meta=lambda: SimpleNamespace(id="prov", model="m")
+                meta=lambda: SimpleNamespace(
+                    id="prov", model="m", type="googlegenai_chat_completion"
+                )
             )
         )
         self._pricing = pricing
@@ -449,7 +451,8 @@ async def test_response_uses_requested_model_and_provider_snapshot():
         }
     )
     event = SimpleNamespace()
-    host.record_request_provider(event, SimpleNamespace(model="override"))
+    adapter = host.record_request_provider(event, SimpleNamespace(model="override"))
+    assert adapter == "googlegenai_chat_completion"
     host.context.get_using_provider = lambda umo: SimpleNamespace(
         meta=lambda: SimpleNamespace(id="changed", model="other-model")
     )

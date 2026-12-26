@@ -35,7 +35,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from .attributor import ESTIMATION_NOTE
+from .attributor import estimation_note
 from .budget import resolve_tz
 from .config import (
     CONFIG_DEFAULTS,
@@ -232,6 +232,7 @@ class WebApiMixin:
     get_fallback_providers: Any
     query_usage: Any
     query_usage_grouped: Any
+    query_usage_cost_rows: Any
     query_supplements: Any
     query_user_token_total: Any
     query_user_cost_total: Any
@@ -281,7 +282,7 @@ class WebApiMixin:
                     f"{prefix}/records/aggregate",
                     self.api_records_aggregate,
                     ["GET"],
-                    "明细二级聚合（按模型/会话）",
+                    "明细二级聚合（按模型/会话/插件）",
                 ),
                 (f"{prefix}/budgets", self.api_budgets, ["GET"], "预算配置与消耗"),
                 (f"{prefix}/providers", self.api_providers, ["GET"], "可用 Provider 列表"),
@@ -517,7 +518,7 @@ class WebApiMixin:
         """``GET /overview``：总览聚合报表（用量 / 成本 / 缓存 / 归因）。"""
         try:
             window = self._param("window", "daily") or "daily"
-            report = await self.build_report(window=window)
+            report = await self.build_report(window=window, include_plugins=True)
             return self._ok(report)
         except Exception as e:
             return self._err(str(e))
@@ -959,14 +960,14 @@ class WebApiMixin:
             return self._err(str(e))
 
     async def api_records_aggregate(self, **kwargs: Any) -> dict[str, Any]:
-        """``GET /records/aggregate``：按模型 / provider / 会话聚合原生用量。
+        """``GET /records/aggregate``：按模型 / provider / 会话 / 插件聚合原生用量。
 
-        Query：``by``（model|provider|umo，默认 model）、``umo`` / ``provider`` / ``model``
+        Query：``by``（model|provider|umo|plugin，默认 model）、``umo`` / ``provider`` / ``model``
         （可选）、``start`` / ``end``（ISO）。返回每组的 token 三类、条数、成本、占比。
         """
         try:
             by = self._param("by", "model") or "model"
-            if by not in ("model", "provider", "umo"):
+            if by not in ("model", "provider", "umo", "plugin"):
                 by = "model"
             start = self._parse_iso(self._param("start"))
             end = self._parse_iso(self._param("end"), is_end=True)
@@ -1036,7 +1037,21 @@ class WebApiMixin:
                     model=model,
                     start=start,
                     end=end,
+                    group_by_plugin=by == "plugin",
                 )
+                if by == "plugin":
+                    from .analytics import _safe_row_cost_in_main, build_plugin_leaderboard_rows
+
+                    for row in pm_rows:
+                        row["cost"] = _safe_row_cost_in_main(row, pricing, main_cur, rates)
+                    items = build_plugin_leaderboard_rows(pm_rows)
+                    return self._ok(
+                        {
+                            "by": by,
+                            "total_tokens": sum(item["tokens"] for item in items),
+                            "groups": items,
+                        }
+                    )
                 for r in pm_rows:
                     key = (r.get("provider_model") if by == "model" else r.get("provider_id")) or ""
                     g = groups.setdefault(
@@ -1624,7 +1639,11 @@ class WebApiMixin:
                             comps[k].append(v)
             avg = {k: round(sum(v) / len(v)) if v else 0 for k, v in comps.items()}
             return self._ok(
-                {"recent": items, "avg_components": avg, "estimation_note": ESTIMATION_NOTE}
+                {
+                    "recent": items,
+                    "avg_components": avg,
+                    "estimation_note": estimation_note(getattr(self, "cfg", None)),
+                }
             )
         except Exception as e:
             return self._err(str(e))

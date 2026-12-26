@@ -169,6 +169,13 @@ const SECTIONS: SettingSection[] = [
         width: 100,
         help: "归因分析的采样百分比，100 = 每次都分析；调低可减少开销。",
       },
+      {
+        k: "image_token_estimate",
+        label: "每张图片估算 Token 数",
+        type: "int",
+        width: 100,
+        help: "仅用于上下文归因。按常用模型和图片尺寸调整，填 0 沿用默认值 85。",
+      },
     ],
   },
   {

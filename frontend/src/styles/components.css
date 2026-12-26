@@ -268,6 +268,7 @@ tr:hover td {
 
 .agg-panel {
   margin-top: 12px;
+  overflow-x: auto;
 }
 
 /* 分页控件 */

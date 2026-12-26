@@ -411,8 +411,8 @@ class SupplementMixin:
                 model = None
         return provider_id, model
 
-    def record_request_provider(self, event: Any, req: Any) -> None:
-        """在请求尾部固定 Provider/模型，防止等待响应期间切换模型导致记错账。"""
+    def record_request_provider(self, event: Any, req: Any) -> str | None:
+        """固定请求的 Provider 和模型，返回适配器类型供同一轮缓存诊断使用。"""
         try:
             conv = getattr(req, "conversation", None)
             event._cost_control_conversation_id = getattr(conv, "cid", None)
@@ -421,8 +421,10 @@ class SupplementMixin:
             meta = prov.meta() if prov is not None else None
             model = getattr(req, "model", None) or getattr(meta, "model", None)
             event._cost_control_provider = (getattr(meta, "id", None), model)
+            return getattr(meta, "type", None)
         except Exception:
             event._cost_control_provider = None
+            return None
 
     def ensure_request_id(self, event: Any) -> None:
         """为一次用户请求（pipeline）生成 request_id 并挂到 event（幂等、绝不抛异常）。

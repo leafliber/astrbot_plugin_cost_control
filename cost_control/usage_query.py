@@ -292,6 +292,7 @@ class UsageQueryMixin:
         self,
         pricing: dict[str, Any],
         *,
+        group_by_plugin: bool = False,
         umo: str | None = None,
         provider: str | None = None,
         model: str | None = None,
@@ -300,14 +301,14 @@ class UsageQueryMixin:
     ) -> list[dict[str, Any]]:
         """返回适合成本计算的 Provider/模型聚合行。
 
-        无分时策略时复用原有快速查询。存在分时策略时，仅为相关 Provider 增加 UTC
+        无分时策略且无需区分插件时复用原有快速查询。存在分时策略时，仅为相关 Provider 增加 UTC
         分钟分组并附 ``created_at``；未配置策略的 Provider 仍只产生一条聚合行。
         """
         from .pricing_schedule import scheduled_provider_ids
 
         schedules = pricing.get("schedules") if isinstance(pricing, dict) else None
         scheduled = scheduled_provider_ids(schedules)
-        if not scheduled:
+        if not scheduled and not group_by_plugin:
             rows = await self.query_usage_grouped(
                 by="provider_model",
                 umo=umo,
@@ -320,21 +321,32 @@ class UsageQueryMixin:
                 pricing, rows, umo=umo, provider=provider, model=model, start=start, end=end
             )
 
-        from sqlalchemy import case
+        from sqlalchemy import case, literal
         from sqlmodel import func, select
 
         try:
             async with self.context.get_db().get_db() as session:
                 source = await usage_rows(
-                    session, umo=umo, provider=provider, model=model, start=start, end=end
+                    session,
+                    umo=umo,
+                    provider=provider,
+                    model=model,
+                    start=start,
+                    end=end,
+                    include_plugin=group_by_plugin,
                 )
                 cols = source.c
-                pricing_bucket = case(
-                    (
-                        cols.provider_id.in_(sorted(scheduled)),
-                        func.strftime("%Y-%m-%d %H:%M", cols.created_at),
-                    ),
-                    else_="",
+                plugin_cols = [cols.plugin_id] if group_by_plugin else []
+                pricing_bucket = (
+                    case(
+                        (
+                            cols.provider_id.in_(sorted(scheduled)),
+                            func.strftime("%Y-%m-%d %H:%M", cols.created_at),
+                        ),
+                        else_="",
+                    )
+                    if scheduled
+                    else literal("")
                 )
                 stmt = select(  # type: ignore[call-overload]
                     pricing_bucket,
@@ -344,7 +356,8 @@ class UsageQueryMixin:
                     func.sum(cols.token_input_cached),
                     func.sum(cols.token_output),
                     func.count(),
-                ).group_by(pricing_bucket, cols.provider_id, cols.provider_model)
+                    *plugin_cols,
+                ).group_by(pricing_bucket, cols.provider_id, cols.provider_model, *plugin_cols)
                 rows = (await session.execute(stmt)).all()
             out: list[dict[str, Any]] = []
             for row in rows:
@@ -365,10 +378,18 @@ class UsageQueryMixin:
                         "token_output": int(row[5] or 0),
                         "count": int(row[6] or 0),
                         "created_at": created_at,
+                        **({"plugin_id": row.plugin_id} if group_by_plugin else {}),
                     }
                 )
             return await self._expand_nonlinear_cost_rows(
-                pricing, out, umo=umo, provider=provider, model=model, start=start, end=end
+                pricing,
+                out,
+                umo=umo,
+                provider=provider,
+                model=model,
+                start=start,
+                end=end,
+                group_by_plugin=group_by_plugin,
             )
         except Exception:
             return []
@@ -627,6 +648,7 @@ class UsageQueryMixin:
         start: datetime | None = None,
         end: datetime | None = None,
         bucket: str | None = None,
+        group_by_plugin: bool = False,
     ) -> list[dict[str, Any]]:
         """阶梯与表达式必须逐条计费，先 SUM 会错误改变每次调用命中的档位。"""
         from .cost import resolve_effective_pricing
@@ -653,7 +675,13 @@ class UsageQueryMixin:
 
         async with self.context.get_db().get_db() as session:
             source = await usage_rows(
-                session, umo=umo, provider=provider, model=model, start=start, end=end
+                session,
+                umo=umo,
+                provider=provider,
+                model=model,
+                start=start,
+                end=end,
+                include_plugin=group_by_plugin,
             )
             cols = source.c
             stmt = select(source).where(
@@ -683,6 +711,8 @@ class UsageQueryMixin:
                 "token_output": int(detail.token_output or 0),
                 "created_at": created,
             }
+            if group_by_plugin:
+                row["plugin_id"] = detail.plugin_id
             if bucket is not None:
                 row["bucket"] = _bucket_key(created, bucket)
             out.append(row)

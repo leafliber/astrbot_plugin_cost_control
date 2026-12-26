@@ -210,9 +210,9 @@ class Main(
             return
         try:
             umo = str(getattr(event, "unified_msg_origin", None) or "")
-            self.record_request_provider(event, req)
+            provider_type = self.record_request_provider(event, req)
             self.pop_injection(req, umo, event=event)
-            await self.run_cache_diag(req, umo)
+            await self.run_cache_diag(req, umo, provider_type=provider_type)
         except Exception as e:
             logger.warning("[cost_control] LLM 请求尾处理失败: %s", e)
 

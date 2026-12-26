@@ -10,11 +10,13 @@ from astrbot.core.star.star_manager import PluginManager
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlmodel import SQLModel
 
+from cost_control.analytics import AnalyticsMixin
 from cost_control.budget import BudgetMixin
 from cost_control.commands import CommandsMixin
 from cost_control.store import StoreMixin
 from cost_control.supplement import SupplementMixin
 from cost_control.usage_query import UsageQueryMixin
+from cost_control.web_api import WebApiMixin
 
 requires_chat = pytest.mark.skipif(
     not hasattr(po, "ChatRequestStat"), reason="宿主尚未引入请求级用量表"
@@ -30,7 +32,15 @@ def test_dashboard_metadata():
         assert any(view.name == "dashboard" for view in meta.views)
 
 
-class _Host(UsageQueryMixin, StoreMixin, SupplementMixin, BudgetMixin, CommandsMixin):
+class _Host(
+    UsageQueryMixin,
+    StoreMixin,
+    SupplementMixin,
+    BudgetMixin,
+    CommandsMixin,
+    AnalyticsMixin,
+    WebApiMixin,
+):
     def get_pricing(self):
         return {
             "user": {
@@ -170,3 +180,132 @@ async def test_native_steps_and_user_budget(host, monkeypatch):
     other = SimpleNamespace(unified_msg_origin="other", plain_result=str)
     report = [text async for text in host.cmd_cost(other)]
     assert "调用 0 次" in report[0] and "example" not in report[0]
+
+
+async def test_legacy_plugin_group_is_unattributed(host):
+    await create_tables(host, po.ProviderStat)
+    async with host.context.get_db().get_db() as session:
+        session.add(
+            po.ProviderStat(umo="s", provider_id="main", provider_model="m", token_output=2)
+        )
+        await session.commit()
+    host._param = {"by": "plugin"}.get
+    result = (await host.api_records_aggregate())["data"]
+    assert result["groups"][0]["key"] == "<legacy>"
+    assert result["groups"][0]["cache_hit_rate"] is None
+    assert result["total_tokens"] == 2
+
+
+@requires_chat
+async def test_plugin_dashboard_matches_billing_and_respects_filters(host):
+    await create_tables(host, po.ChatRequestStat, po.ProviderStat)
+    now = datetime.now(UTC) - timedelta(minutes=1)
+    base = dict(umo="s", provider_id="main", provider_model="m", created_at=now)
+
+    def chat(plugin, **fields):
+        return po.ChatRequestStat(
+            **{**base, "duration": 1, "status": "completed", "plugin_id": plugin, **fields}
+        )
+
+    async with host.context.get_db().get_db() as session:
+        session.add_all(
+            [
+                po.ProviderStat(**base, token_output=20),
+                chat(None, token_input_other=10),
+                chat(" ", token_input_other=20),
+                chat(" plug ", token_input_cached=90, token_input_other=10),
+                chat("plug", token_input_other=200, provider_id="fallback"),
+                chat("plug", status="error"),
+                chat("plug", status="aborted", token_output=7),
+                chat("other", umo="other", token_output=1),
+                chat("old", created_at=now - timedelta(days=60), token_output=99),
+            ]
+        )
+        await session.commit()
+
+    host.cfg = {"currency_symbol": "CNY", "exchange_rates": {"USD": 1, "CNY": 7}}
+    host._param = {"window": "weekly"}.get
+    dashboard = (await host.api_overview())["data"]
+    groups = dashboard["cost_by_plugin"]
+    assert [g["key"] for g in groups] == ["plug", "<core>", "<legacy>", "other"]
+    assert groups[0]["count"] == 3
+    assert groups[0]["tokens"] == 307
+    assert groups[0]["cache_hit_rate"] == 30
+    assert groups[0]["cost"] == 28
+    assert groups[0]["cost_pct"] == 50
+    assert sum(g["cost"] for g in groups) == dashboard["cost"] == 56
+    assert sum(g["count"] for g in groups) == dashboard["usage"]["count"] == 7
+    report = await host.build_report(window="weekly")
+    assert "cost_by_plugin" not in report
+    assert report["cost_by_model"] == dashboard["cost_by_model"]
+
+    host._param = {
+        "by": "plugin",
+        "umo": "s",
+        "provider": "main",
+        "model": "m",
+        "start": (now - timedelta(hours=1)).isoformat(),
+        "end": now.isoformat(),
+    }.get
+    filtered = (await host.api_records_aggregate())["data"]
+    assert filtered["total_tokens"] == 157
+    assert [g["key"] for g in filtered["groups"]] == ["plug", "<core>", "<legacy>"]
+    assert filtered["groups"][0]["count"] == 2
+    assert filtered["groups"][0]["cache_hit_rate"] == 90
+    assert filtered["groups"][0]["cost"] == 14
+
+
+@requires_chat
+async def test_plugin_cost_preserves_nonlinear_and_scheduled_rates(host):
+    await create_tables(host, po.ChatRequestStat)
+    t = datetime(2026, 8, 31, 9, tzinfo=UTC)
+    async with host.context.get_db().get_db() as session:
+        for plugin, provider, hour, tokens in [
+            ("small", "expr", 0, 60),
+            ("small", "expr", 0, 60),
+            ("big", "expr", 0, 120),
+            ("daily", "peak", 0, 1),
+            ("daily", "peak", 12, 1),
+        ]:
+            session.add(
+                po.ChatRequestStat(
+                    created_at=t + timedelta(hours=hour),
+                    umo="s",
+                    status="completed",
+                    provider_id=provider,
+                    provider_model="m",
+                    plugin_id=plugin,
+                    token_input_other=tokens,
+                    duration=0.5,
+                )
+            )
+        await session.commit()
+    host.get_pricing = lambda: {
+        "user": {
+            "expr": {"mode": "tiered_expr", "expr": "p < 100 ? p : p * 10"},
+            "peak": {"mode": "per_turn", "price": 1},
+        },
+        "schedules": {
+            "peak": {
+                "enabled": True,
+                "timezone": "UTC",
+                "periods": [
+                    {
+                        "id": "day",
+                        "name": "day",
+                        "start": "09:00",
+                        "end": "18:00",
+                        "weekdays": [1],
+                        "adjustment": {"type": "multiplier", "value": 2},
+                    }
+                ],
+            }
+        },
+    }
+    host._param = {"by": "plugin"}.get
+    data = (await host.api_records_aggregate())["data"]
+    assert {r["key"]: r["cost"] for r in data["groups"]} == {
+        "daily": 3,
+        "small": 0.00012,
+        "big": 0.0012,
+    }

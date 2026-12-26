@@ -17,7 +17,7 @@ from typing import Any
 
 from astrbot import logger
 from astrbot.api.star import StarTools
-from sqlalchemy import DateTime, delete, text
+from sqlalchemy import DateTime, delete, event, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlmodel import JSON, Field, SQLModel, select
 
@@ -175,14 +175,23 @@ class StoreMixin:
             max_overflow=10,
             connect_args={"timeout": 30, "check_same_thread": False},
         )
+
+        # WAL 随数据库持久化，超时和同步级别则必须为池中每个连接设置。
+        @event.listens_for(engine.sync_engine, "connect")
+        def configure_connection(dbapi_connection: Any, _: Any) -> None:
+            cursor = dbapi_connection.cursor()
+            try:
+                cursor.execute("PRAGMA busy_timeout=30000")
+                cursor.execute("PRAGMA synchronous=NORMAL")
+            finally:
+                cursor.close()
+
         try:
             # 仅创建本插件自有表，避免把 astrbot 全局 SQLModel.metadata 的其它表
             # 一并建进独立库。
             async with engine.begin() as conn:
                 # 启用 WAL 模式（并发读写性能提升，减少 database is locked）
                 await conn.execute(text("PRAGMA journal_mode=WAL"))
-                await conn.execute(text("PRAGMA busy_timeout=5000"))
-                await conn.execute(text("PRAGMA synchronous=NORMAL"))
                 await conn.run_sync(
                     lambda sync_conn: SQLModel.metadata.create_all(
                         sync_conn,
@@ -205,6 +214,18 @@ class StoreMixin:
                         await conn.execute(
                             text(f'ALTER TABLE cache_events ADD COLUMN "{column}" TEXT')
                         )
+                # 兼容已建表的旧库，避免按会话或提供商查最近记录时额外排序。
+                for table, column in (
+                    ("cost_supplements", "umo"),
+                    ("cost_supplements", "provider_id"),
+                    ("cache_events", "umo"),
+                ):
+                    await conn.execute(
+                        text(
+                            f"CREATE INDEX IF NOT EXISTS ix_{table}_{column}_created_at "
+                            f"ON {table} ({column}, created_at DESC)"
+                        )
+                    )
         except BaseException:
             await engine.dispose()
             raise

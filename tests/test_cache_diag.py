@@ -70,6 +70,41 @@ def test_line_diff_long_line_truncation():
     assert len(plus[0]["text"]) == 51  # 50 + …
 
 
+def test_line_diff_preserves_tail_injection_in_long_prompt_without_head_bloat():
+    """长提示词末尾变更必须完整保留，且不回填前部稳定行。"""
+    prefix = [f"stable line {i:03d}" for i in range(250)]
+    old = "\n".join(prefix + ["tail_inject: old"])
+    new = "\n".join(prefix + ["tail_inject: new"])
+    d = _line_diff(old, new, max_lines=40, context_lines=2)
+    assert d is not None
+    assert any(dl["op"] == "-" and dl["text"] == "tail_inject: old" for dl in d)
+    assert any(dl["op"] == "+" and dl["text"] == "tail_inject: new" for dl in d)
+    # 仅保留紧邻 2 行上下文（248, 249），不回填第 0..247 行稳定前缀
+    assert len(d) == 4
+    assert [dl["text"] for dl in d] == [
+        "stable line 248",
+        "stable line 249",
+        "tail_inject: old",
+        "tail_inject: new",
+    ]
+
+
+def test_line_diff_prioritizes_both_head_and_tail_changes_in_original_order():
+    """首尾同时存在变更时，所有变更行优先于上下文行保留，且维持原文顺序。"""
+    lines_old = [f"line {i:03d}" for i in range(220)]
+    lines_new = list(lines_old)
+    for i in range(5, 10):
+        lines_new[i] = f"head_changed {i}"
+    for i in range(210, 215):
+        lines_new[i] = f"tail_changed {i}"
+    d = _line_diff("\n".join(lines_old), "\n".join(lines_new), max_lines=24, context_lines=2)
+    assert d is not None
+    plus_texts = [dl["text"] for dl in d if dl["op"] == "+"]
+    assert plus_texts == [f"head_changed {i}" for i in range(5, 10)] + [
+        f"tail_changed {i}" for i in range(210, 215)
+    ]
+
+
 # ===== _format_tools =====
 
 
@@ -415,3 +450,52 @@ def test_tool_signature_includes_enum_and_untruncated_description():
     assert middle["tools_hash"] != old["tools_hash"]
     tool["description"] += "changed"
     assert m._context_signature(req)["tools_hash"] != middle["tools_hash"]
+
+
+def test_large_tool_snapshot_only_stores_changed_tool():
+    tools = [_MockTool(f"stable{i}", "描述" * 50, {}) for i in range(100)]
+    before = {"tools_hash": "a", "tools_text": _format_tools(tools)}
+    tools.append(_MockTool("new", "新工具", {}))
+    after = {"tools_hash": "b", "tools_text": _format_tools(tools)}
+    (event,) = diagnose_changes(after, before, {})
+    assert event["before"]["tools_text"] == ""
+    assert event["after"]["tools_text"] == "[new] 新工具"
+    assert "stable0" in before["tools_text"]
+
+
+def test_tool_signatures_follow_host_adapter_and_preserve_order():
+    from types import SimpleNamespace
+
+    from astrbot.core.agent.tool import FunctionTool, ToolSet
+
+    from cost_control.cache_diag import CacheDiagMixin, _hash_text
+
+    a = FunctionTool(name="a", description="first", parameters={"type": "object"})
+    b = FunctionTool(name="b", description="second", parameters={"type": "object"})
+    host = CacheDiagMixin()
+    req = SimpleNamespace(func_tool=ToolSet([b, a]), model="claude")
+    for provider_type, schema in [
+        ("openai_chat_completion", req.func_tool.openai_schema),
+        ("anthropic_chat_completion", req.func_tool.anthropic_schema),
+        ("googlegenai_chat_completion", req.func_tool.google_schema),
+    ]:
+        sig = host._context_signature(req, provider_type=provider_type)
+        assert sig["tools_hash"] == _hash_text(schema())
+    req.func_tool = ToolSet([a, b])
+    new = host._context_signature(req, provider_type="googlegenai_chat_completion")
+    assert new["tools_hash"] != sig["tools_hash"]
+
+
+def test_schema_failure_does_not_discard_other_signatures():
+    from types import SimpleNamespace
+
+    from cost_control.cache_diag import CacheDiagMixin, _hash_text
+
+    def invalid():
+        raise ValueError("invalid input schema")
+
+    tools = SimpleNamespace(anthropic_schema=invalid, openai_schema=lambda: [{"name": "ok"}])
+    req = SimpleNamespace(func_tool=tools, system_prompt="keep")
+    sig = CacheDiagMixin()._context_signature(req, provider_type="anthropic_chat_completion")
+    assert sig["tools_hash"] == _hash_text(tools.openai_schema())
+    assert sig["system_hash"] == _hash_text("keep")
