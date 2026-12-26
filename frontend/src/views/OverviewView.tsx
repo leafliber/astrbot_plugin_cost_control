@@ -5,6 +5,8 @@ import {
   fmtCost,
   fmtNum,
   getCurrencyCode,
+  pluginHitRate,
+  pluginLabel,
   shortModelName,
   shortUmo,
   windowLabel,
@@ -207,51 +209,49 @@ export function OverviewView({
           )}
         </Panel>
       </div>
-      <Panel title="按插件成本与缓存命中排行">
-        {byPlugin.length ? (
-          <table>
-            <thead>
-              <tr>
-                <th>插件</th>
-                <th>调用</th>
-                <th>输入(非缓存)</th>
-                <th>缓存命中</th>
-                <th>输出</th>
-                <th>缓存命中率</th>
-                <th>成本</th>
-                <th>费用占比</th>
-              </tr>
-            </thead>
-            <tbody>
-              {byPlugin.map((p) => (
-                <tr key={p.plugin_id}>
-                  <td className="mono" title={p.plugin_id}>
-                    {p.plugin_id === "<core>" ? "核心对话 (<core>)" : p.plugin_id}
-                  </td>
-                  <td>
-                    {fmtNum(p.count)}
-                    {(p.error_count ?? 0) > 0 && (
-                      <span className="muted small">（异常 {fmtNum(p.error_count)}）</span>
-                    )}
-                  </td>
-                  <td>{fmtNum(p.token_input_other)}</td>
-                  <td>{fmtNum(p.token_input_cached)}</td>
-                  <td>{fmtNum(p.token_output)}</td>
-                  <td>{p.cache_hit_rate.toFixed(1)}%</td>
-                  <td>{fmtCost(p.cost)}</td>
-                  <td style={{ minWidth: 120 }}>
-                    <ProgressBar ratio={p.cost_pct} warnAt={25} badAt={50}>
-                      {p.cost_pct}%
-                    </ProgressBar>
-                  </td>
+      {byPlugin.some((p) => p.key !== "<legacy>" && p.key !== "<core>") && (
+        <Panel title="插件成本与缓存命中率">
+          <div style={{ overflowX: "auto" }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>插件</th>
+                  <th>调用</th>
+                  <th>非缓存输入</th>
+                  <th>缓存输入</th>
+                  <th>输出</th>
+                  <th>缓存命中率</th>
+                  <th>成本</th>
+                  <th>费用占比</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        ) : (
-          <Empty text="暂无插件维度数据" />
-        )}
-      </Panel>
+              </thead>
+              <tbody>
+                {byPlugin.slice(0, 10).map((p) => (
+                  <tr key={p.key}>
+                    <td className="mono" title={p.key}>
+                      {pluginLabel(p.key)}
+                    </td>
+                    <td>{fmtNum(p.count)}</td>
+                    <td>{fmtNum(p.token_input_other)}</td>
+                    <td>{fmtNum(p.token_input_cached)}</td>
+                    <td>{fmtNum(p.token_output)}</td>
+                    <td>{pluginHitRate(p.cache_hit_rate)}</td>
+                    <td>{fmtCost(p.cost)}</td>
+                    <td style={{ minWidth: 120 }}>
+                      <ProgressBar ratio={p.cost_pct} warnAt={25} badAt={50}>
+                        {p.cost_pct}%
+                      </ProgressBar>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {byPlugin.length > 10 && (
+            <p className="muted small">仅显示成本前 10 项，可在「明细」中按插件查看全部记录。</p>
+          )}
+        </Panel>
+      )}
     </div>
   );
 }

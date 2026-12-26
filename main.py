@@ -199,21 +199,20 @@ class Main(
         except Exception as e:
             logger.warning("[cost_control] 归因初始快照失败: %s", e)
 
-    @filter.on_llm_request(priority=-2000000)
+    @filter.on_llm_request(priority=-100000)
     async def on_llm_request_tail(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
-        """LLM 请求前（最低优先级 -2000000）：归因注入差 + 缓存破坏诊断。
+        """LLM 请求前（最低优先级）：归因注入差 + 缓存破坏诊断。
 
-        在所有高优先级及延迟改写钩子执行完毕后运行：确保看到最终发往 LLM 的
-        prompt/tools/system 状态，与 head 快照对比得到本轮注入量，并与上一轮
-        上下文签名对比做四类缓存破坏诊断。coroutine，不 yield。
+        在所有高优先级钩子执行完毕后：与 head 快照对比得到本轮各组件注入量，
+        并与上一轮上下文签名对比做缓存破坏四类诊断。coroutine，不 yield。
         """
         if not self._event_enabled(event):
             return
         try:
             umo = str(getattr(event, "unified_msg_origin", None) or "")
-            self.record_request_provider(event, req)
+            provider_type = self.record_request_provider(event, req)
             self.pop_injection(req, umo, event=event)
-            await self.run_cache_diag(req, umo, event=event)
+            await self.run_cache_diag(req, umo, provider_type=provider_type)
         except Exception as e:
             logger.warning("[cost_control] LLM 请求尾处理失败: %s", e)
 
@@ -227,7 +226,8 @@ class Main(
         if not self._event_enabled(event):
             return
         try:
-            record = await self.collect_response(event, resp)
+            records = await self.collect_steps(event, resp)
+            record = records[-1]
             umo = record.get("umo", "") or ""
             # 把 tail 算出的注入归因挂到本次补充记录
             if umo:
@@ -236,7 +236,7 @@ class Main(
                 if inj:
                     record["injection_total"] = inj.get("injected_total")
                     record["attribution"] = inj.get("final")
-            await self.save_supplement(record)
+            await self.save_supplement(*records)
             # 缓存命中率低于阈值则告警（带冷却）
             rate, alert = self.check_hit_rate(record)
             if alert:

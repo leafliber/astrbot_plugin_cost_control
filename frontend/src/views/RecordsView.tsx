@@ -2,7 +2,9 @@ import { useMemo, useState } from "react";
 import { api } from "../lib/api";
 import { rangeParams } from "../lib/recordRange";
 import { useApi } from "../hooks/useApi";
-import { fmtCost, fmtNum, shortModelName, shortTime, shortUmo } from "../lib/format";
+import {
+  fmtCost, fmtNum, pluginHitRate, pluginLabel, shortModelName, shortTime, shortUmo,
+} from "../lib/format";
 import type {
   RecordsFilter,
   RecordsOrderBy,
@@ -91,7 +93,7 @@ export function RecordsView({ refreshNonce }: { refreshNonce: number }) {
     setPage(1);
   };
 
-  const groups = aggRes.data?.groups || [];
+  const groups = aggRes.data?.by === aggMode ? aggRes.data.groups : [];
   const rows = rowsRes.data || [];
   const totalCost = groups.reduce((acc, g) => acc + (g.cost || 0), 0);
   const sums = rows.reduce<{ input: number; cached: number; output: number; creation: number; cost: number }>(
@@ -198,7 +200,7 @@ export function RecordsView({ refreshNonce }: { refreshNonce: number }) {
             ]}
           />
         </div>
-        {aggRes.loading && !aggRes.data ? (
+        {aggRes.loading && aggRes.data?.by !== aggMode ? (
           <Loading message="加载聚合…" />
         ) : aggRes.error ? (
           <div className="muted">聚合失败：{aggRes.error}</div>
@@ -219,16 +221,14 @@ export function RecordsView({ refreshNonce }: { refreshNonce: number }) {
             </thead>
             <tbody>
               {groups.map((g) => {
-                const costPct = totalCost
-                  ? Math.round((g.cost * 1000) / totalCost) / 10
-                  : 0;
+                const costPct = g.cost_pct ?? (
+                  totalCost ? Math.round((g.cost * 1000) / totalCost) / 10 : 0
+                );
                 const label =
                   aggMode === "model"
                     ? shortModelName(g.key)
                     : aggMode === "plugin"
-                      ? g.key === "<core>"
-                        ? "核心对话 (<core>)"
-                        : g.key
+                      ? pluginLabel(g.key)
                       : shortUmo(g.key);
                 return (
                   <tr key={g.key}>
@@ -237,7 +237,7 @@ export function RecordsView({ refreshNonce }: { refreshNonce: number }) {
                     </td>
                     <td>{fmtNum(g.count)}</td>
                     {aggMode === "plugin" && (
-                      <td>{(g.cache_hit_rate ?? 0).toFixed(1)}%</td>
+                      <td>{pluginHitRate(g.cache_hit_rate)}</td>
                     )}
                     <td>{fmtNum(g.tokens)}</td>
                     <td>{fmtCost(g.cost)}</td>

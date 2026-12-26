@@ -2,16 +2,14 @@
 
 from cost_control.attributor import (
     AUDIO_TOKEN_EST,
-    ESTIMATION_NOTE,
     IMAGE_TOKEN_EST,
-    IMAGE_TOKEN_HIGH_EST,
-    IMAGE_TOKEN_LOW_EST,
     AttributorMixin,
     _content_part_tokens,
     _content_tokens,
     _str_tokens,
-    estimate_image_tokens,
     estimate_tokens,
+    estimation_note,
+    image_token_estimate,
 )
 
 
@@ -59,40 +57,21 @@ def test_content_tokens_multimodal():
         {"type": "image_url", "image_url": {"url": "x"}},
         {"type": "input_audio", "input_audio": {"data": "y"}},
     ]
-    assert IMAGE_TOKEN_EST == 258
     assert _content_tokens(content) == _str_tokens("hello") + IMAGE_TOKEN_EST + AUDIO_TOKEN_EST
 
 
-def test_image_token_estimation_detail_aware_and_configurable():
-    assert IMAGE_TOKEN_EST == 258
-    assert IMAGE_TOKEN_LOW_EST == 85
-    assert IMAGE_TOKEN_HIGH_EST == 765
-    assert str(IMAGE_TOKEN_EST) in ESTIMATION_NOTE
-
-    assert estimate_image_tokens({"type": "image_url", "image_url": {"url": "a"}}) == 258
-    assert estimate_image_tokens({"type": "image_url", "image_url": {"url": "a", "detail": "low"}}) == 85
-    assert estimate_image_tokens({"type": "image_url", "image_url": {"url": "a", "detail": "high"}}) == 765
-    assert estimate_image_tokens({"type": "image_url", "image_url": {"url": "a", "detail": "auto"}}, default=512) == 512
-
+def test_image_token_estimate_is_consistent_and_configurable():
+    assert IMAGE_TOKEN_EST == 85
+    for raw in (True, -1, 0, None, "bad"):
+        assert image_token_estimate({"attribution": {"image_token_estimate": raw}}) == 85
     m = _mixin()
     m.cfg = {"attribution": {"image_token_estimate": 512}}
-    req = _FakeReq(
-        prompt="看图",
-        image_urls=["u1"],
-        contexts=[
-            {
-                "role": "user",
-                "content": [
-                    {"type": "image_url", "image_url": {"url": "x"}},
-                    {"type": "image_url", "image_url": {"url": "y", "detail": "low"}},
-                    {"type": "image_url", "image_url": {"url": "z", "detail": "high"}},
-                ],
-            }
-        ],
-    )
-    snap = m.snapshot_context(req)
-    assert snap["user"] == _str_tokens("看图") + 512
-    assert snap["history"] == 512 + 85 + 765
+    part = {"type": "image_url", "image_url": {"url": "x"}}
+    messages = [{"role": "user", "content": [part, part]}]
+    snap = m.snapshot_context(_FakeReq(image_urls=["u"], contexts=messages, extra=[part]))
+    assert snap["user"] == snap["extra"] == 512
+    assert snap["history"] == m.estimate_tokens(messages) == 1024
+    assert "512" in estimation_note(m.cfg)
 
 
 def test_estimate_tokens_messages():

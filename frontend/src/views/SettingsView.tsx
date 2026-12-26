@@ -169,6 +169,13 @@ const SECTIONS: SettingSection[] = [
         width: 100,
         help: "归因分析的采样百分比，100 = 每次都分析；调低可减少开销。",
       },
+      {
+        k: "image_token_estimate",
+        label: "每张图片估算 Token 数",
+        type: "int",
+        width: 100,
+        help: "仅用于上下文归因。按常用模型和图片尺寸调整，填 0 沿用默认值 85。",
+      },
     ],
   },
   {
@@ -257,7 +264,7 @@ export function SettingsView({
     {
       key: "usage_stats",
       label: "原生用量记录",
-      desc: "AstrBot 内置原生用量表（ChatRequestStat / 历史 ProviderStat）",
+      desc: "清空 AstrBot 历史用量和 4.30 起的请求记录，含后台插件调用",
     },
     {
       key: "ai_diag",

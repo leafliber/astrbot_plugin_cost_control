@@ -23,28 +23,12 @@ export interface TopSession {
   cost?: number;
 }
 
-export interface PluginLeaderboardItem {
-  plugin_id: string;
-  count: number;
-  error_count?: number;
+export interface PluginLeaderboardItem extends RecordsAggregateGroup {
   token_input_other: number;
   token_input_cached: number;
   token_output: number;
-  tokens: number;
-  cache_hit_rate: number;
-  cost: number;
-  pct: number;
+  cache_hit_rate: number | null;
   cost_pct: number;
-}
-
-export interface PluginLeaderboardResponse {
-  window?: Window;
-  start?: string | null;
-  end?: string | null;
-  total_cost: number;
-  total_tokens: number;
-  total_calls: number;
-  items: PluginLeaderboardItem[];
 }
 
 export interface OverviewReport {
@@ -134,17 +118,12 @@ export interface RecordRow {
 
 export interface RecordsAggregateGroup {
   key: string;
-  plugin_id?: string;
   count: number;
-  error_count?: number;
   tokens: number;
-  token_input_other?: number;
-  token_input_cached?: number;
-  token_output?: number;
-  cache_hit_rate?: number;
+  cache_hit_rate?: number | null;
+  cost_pct?: number;
   cost: number;
   pct: number;
-  cost_pct?: number;
 }
 
 export interface RecordsAggregate {
