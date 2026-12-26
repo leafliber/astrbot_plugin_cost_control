@@ -257,7 +257,7 @@ export function SettingsView({
     {
       key: "usage_stats",
       label: "原生用量记录",
-      desc: "AstrBot 内置 ProviderStat 表（全量 token 用量记录）",
+      desc: "清空 AstrBot 历史用量和 4.30 起的请求记录，含后台插件调用",
     },
     {
       key: "ai_diag",

@@ -849,7 +849,7 @@ class WebApiMixin:
             return self._err(str(e))
 
     async def api_timeline(self, **kwargs: Any) -> dict[str, Any]:
-        """``GET /timeline``：用量 / 调用次数时序（基于 ProviderStat 全量历史）。
+        """``GET /timeline``：用量 / 调用次数时序（基于 AstrBot 新旧原生用量表）。
 
         Query：``days``（默认 14，上限 90）、``bucket``（day|hour，默认 day）、
         ``umo`` / ``provider`` / ``model``（可选筛选）。
@@ -914,7 +914,7 @@ class WebApiMixin:
                     "cost_series": cost_series,
                     "bucket": bucket,
                     "days": days,
-                    "coverage_note": "基于 ProviderStat 全量历史（按 UTC 分桶，展示为本地日）",
+                    "coverage_note": "基于 AstrBot 新旧原生用量表（按 UTC 分桶，展示为本地日）",
                 }
             )
         except Exception as e:
@@ -959,7 +959,7 @@ class WebApiMixin:
             return self._err(str(e))
 
     async def api_records_aggregate(self, **kwargs: Any) -> dict[str, Any]:
-        """``GET /records/aggregate``：按模型 / provider / 会话聚合 ProviderStat 用量。
+        """``GET /records/aggregate``：按模型 / provider / 会话聚合原生用量。
 
         Query：``by``（model|provider|umo，默认 model）、``umo`` / ``provider`` / ``model``
         （可选）、``start`` / ``end``（ISO）。返回每组的 token 三类、条数、成本、占比。

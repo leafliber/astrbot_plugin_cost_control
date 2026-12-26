@@ -1,6 +1,6 @@
 """用量查询 Mixin。
 
-封装对原生 ``ProviderStat`` 表的四维（会话 / 用户 / 模型 / 全局）聚合查询，
+封装对 AstrBot 新旧原生用量表的四维（会话 / 用户 / 模型 / 全局）聚合查询，
 供预算检查、报表、命令复用。
 
 可测性设计：聚合逻辑抽成模块级纯函数 ``aggregate_rows``（不依赖 astrbot /
@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from typing import Any
+
+from .native_usage import delete_native_usage, usage_rows
 
 # 时序分桶支持的列白名单（由 ``query_usage_timeseries`` 校验后传入 ``bucketize_rows``）。
 TIMESERIES_BUCKETS = ("day", "hour")
@@ -98,7 +100,7 @@ def bucketize_rows(
 
 
 class UsageQueryMixin:
-    """查询 ``ProviderStat`` 聚合用量的 Mixin。"""
+    """查询原生统计表聚合用量的 Mixin。"""
 
     # 由 ``Main`` 宿主提供（Mixin 不定义 ``__init__``）。
     context: Any
@@ -114,7 +116,7 @@ class UsageQueryMixin:
     ) -> dict[str, Any]:
         """按条件聚合查询 token 用量（SQL SUM/COUNT，失败返回零值）。
 
-        时间窗口基于 ``ProviderStat.created_at``（UTC datetime）；注意
+        时间窗口基于 ``created_at``（UTC datetime）；注意
         ``start_time`` / ``end_time`` 是 float（耗时/时间戳），不适合做窗口筛选。
 
         Args:
@@ -128,7 +130,6 @@ class UsageQueryMixin:
             包含 ``token_input_other`` / ``token_input_cached`` / ``token_output``
             / ``count`` 的聚合 dict。
         """
-        from astrbot.core.db.po import ProviderStat
         from sqlmodel import func, select
 
         zero: dict[str, Any] = {
@@ -138,24 +139,17 @@ class UsageQueryMixin:
             "count": 0,
         }
         try:
-            db = self.context.get_db()
-            stmt = select(
-                func.sum(ProviderStat.token_input_other),
-                func.sum(ProviderStat.token_input_cached),
-                func.sum(ProviderStat.token_output),
-                func.count(),
-            )
-            if umo:
-                stmt = stmt.where(ProviderStat.umo == umo)
-            if provider:
-                stmt = stmt.where(ProviderStat.provider_id == provider)
-            if model:
-                stmt = stmt.where(ProviderStat.provider_model == model)
-            if start:
-                stmt = stmt.where(ProviderStat.created_at >= start)
-            if end:
-                stmt = stmt.where(ProviderStat.created_at <= end)
-            async with db.get_db() as session:
+            async with self.context.get_db().get_db() as session:
+                source = await usage_rows(
+                    session, umo=umo, provider=provider, model=model, start=start, end=end
+                )
+                cols = source.c
+                stmt = select(
+                    func.sum(cols.token_input_other),
+                    func.sum(cols.token_input_cached),
+                    func.sum(cols.token_output),
+                    func.count(),
+                )
                 result = await session.execute(stmt)
                 row = result.one()
             return {
@@ -178,16 +172,7 @@ class UsageQueryMixin:
         if not pid:
             return 0
 
-        from astrbot.core.db.po import ProviderStat
-        from sqlalchemy import delete
-
-        db = self.context.get_db()
-        async with db.get_db() as session:
-            result = await session.execute(
-                delete(ProviderStat).where(ProviderStat.provider_id == pid)
-            )
-            await session.commit()
-            return int(result.rowcount or 0)
+        return await delete_native_usage(self.context, provider_id=pid)
 
     async def query_records(
         self,
@@ -199,27 +184,19 @@ class UsageQueryMixin:
         end: datetime | None = None,
         limit: int = 100,
     ) -> list[Any]:
-        """按条件查询 ``ProviderStat`` 明细行（最新优先，失败返回空列表）。"""
-        from astrbot.core.db.po import ProviderStat
+        """按条件查询原生用量明细行（最新优先，失败返回空列表）。"""
         from sqlmodel import select
 
         try:
-            db = self.context.get_db()
-            stmt = select(ProviderStat)
-            if umo:
-                stmt = stmt.where(ProviderStat.umo == umo)
-            if provider:
-                stmt = stmt.where(ProviderStat.provider_id == provider)
-            if model:
-                stmt = stmt.where(ProviderStat.provider_model == model)
-            if start:
-                stmt = stmt.where(ProviderStat.created_at >= start)
-            if end:
-                stmt = stmt.where(ProviderStat.created_at <= end)
-            stmt = stmt.order_by(ProviderStat.created_at.desc()).limit(limit)
-            async with db.get_db() as session:
+            async with self.context.get_db().get_db() as session:
+                source = await usage_rows(
+                    session, umo=umo, provider=provider, model=model, start=start, end=end
+                )
+                cols = source.c
+                stmt = select(source)
+                stmt = stmt.order_by(cols.created_at.desc()).limit(limit)
                 result = await session.execute(stmt)
-                return list(result.scalars().all())
+                return list(result.all())
         except Exception:
             return []
 
@@ -249,46 +226,38 @@ class UsageQueryMixin:
             "token_output": int, "count": int}, ...]``，``key`` 为分组值
             （模型名 / provider id / umo）。失败返回空列表。
         """
-        from astrbot.core.db.po import ProviderStat
         from sqlmodel import func, select
 
         try:
-            db = self.context.get_db()
-            composite = by == "provider_model"
-            if by == "provider":
-                group_col = ProviderStat.provider_id
-            elif by == "umo":
-                group_col = ProviderStat.umo
-            else:
-                group_col = ProviderStat.provider_model
-            if composite:
-                stmt = select(  # type: ignore[call-overload]
-                    ProviderStat.provider_id,
-                    ProviderStat.provider_model,
-                    func.sum(ProviderStat.token_input_other),
-                    func.sum(ProviderStat.token_input_cached),
-                    func.sum(ProviderStat.token_output),
-                    func.count(),
-                ).group_by(ProviderStat.provider_id, ProviderStat.provider_model)
-            else:
-                stmt = select(  # type: ignore[call-overload]
-                    group_col,
-                    func.sum(ProviderStat.token_input_other),
-                    func.sum(ProviderStat.token_input_cached),
-                    func.sum(ProviderStat.token_output),
-                    func.count(),
-                ).group_by(group_col)
-            if umo:
-                stmt = stmt.where(ProviderStat.umo == umo)
-            if provider:
-                stmt = stmt.where(ProviderStat.provider_id == provider)
-            if model:
-                stmt = stmt.where(ProviderStat.provider_model == model)
-            if start:
-                stmt = stmt.where(ProviderStat.created_at >= start)
-            if end:
-                stmt = stmt.where(ProviderStat.created_at <= end)
-            async with db.get_db() as session:
+            async with self.context.get_db().get_db() as session:
+                source = await usage_rows(
+                    session, umo=umo, provider=provider, model=model, start=start, end=end
+                )
+                cols = source.c
+                composite = by == "provider_model"
+                if by == "provider":
+                    group_col = cols.provider_id
+                elif by == "umo":
+                    group_col = cols.umo
+                else:
+                    group_col = cols.provider_model
+                if composite:
+                    stmt = select(  # type: ignore[call-overload]
+                        cols.provider_id,
+                        cols.provider_model,
+                        func.sum(cols.token_input_other),
+                        func.sum(cols.token_input_cached),
+                        func.sum(cols.token_output),
+                        func.count(),
+                    ).group_by(cols.provider_id, cols.provider_model)
+                else:
+                    stmt = select(  # type: ignore[call-overload]
+                        group_col,
+                        func.sum(cols.token_input_other),
+                        func.sum(cols.token_input_cached),
+                        func.sum(cols.token_output),
+                        func.count(),
+                    ).group_by(group_col)
                 result = await session.execute(stmt)
                 rows = result.all()
             out: list[dict[str, Any]] = []
@@ -351,39 +320,31 @@ class UsageQueryMixin:
                 pricing, rows, umo=umo, provider=provider, model=model, start=start, end=end
             )
 
-        from astrbot.core.db.po import ProviderStat
         from sqlalchemy import case
         from sqlmodel import func, select
 
         try:
-            db = self.context.get_db()
-            pricing_bucket = case(
-                (
-                    ProviderStat.provider_id.in_(sorted(scheduled)),
-                    func.strftime("%Y-%m-%d %H:%M", ProviderStat.created_at),
-                ),
-                else_="",
-            )
-            stmt = select(  # type: ignore[call-overload]
-                pricing_bucket,
-                ProviderStat.provider_id,
-                ProviderStat.provider_model,
-                func.sum(ProviderStat.token_input_other),
-                func.sum(ProviderStat.token_input_cached),
-                func.sum(ProviderStat.token_output),
-                func.count(),
-            ).group_by(pricing_bucket, ProviderStat.provider_id, ProviderStat.provider_model)
-            if umo:
-                stmt = stmt.where(ProviderStat.umo == umo)
-            if provider:
-                stmt = stmt.where(ProviderStat.provider_id == provider)
-            if model:
-                stmt = stmt.where(ProviderStat.provider_model == model)
-            if start:
-                stmt = stmt.where(ProviderStat.created_at >= start)
-            if end:
-                stmt = stmt.where(ProviderStat.created_at <= end)
-            async with db.get_db() as session:
+            async with self.context.get_db().get_db() as session:
+                source = await usage_rows(
+                    session, umo=umo, provider=provider, model=model, start=start, end=end
+                )
+                cols = source.c
+                pricing_bucket = case(
+                    (
+                        cols.provider_id.in_(sorted(scheduled)),
+                        func.strftime("%Y-%m-%d %H:%M", cols.created_at),
+                    ),
+                    else_="",
+                )
+                stmt = select(  # type: ignore[call-overload]
+                    pricing_bucket,
+                    cols.provider_id,
+                    cols.provider_model,
+                    func.sum(cols.token_input_other),
+                    func.sum(cols.token_input_cached),
+                    func.sum(cols.token_output),
+                    func.count(),
+                ).group_by(pricing_bucket, cols.provider_id, cols.provider_model)
                 rows = (await session.execute(stmt)).all()
             out: list[dict[str, Any]] = []
             for row in rows:
@@ -422,7 +383,7 @@ class UsageQueryMixin:
         provider: str | None = None,
         model: str | None = None,
     ) -> list[dict[str, Any]]:
-        """按天 / 小时分桶聚合 token 用量与条数（基于 ``ProviderStat``，全量历史）。
+        """按天 / 小时分桶聚合 token 用量与条数（基于新旧原生统计，全量历史）。
 
         用 SQLite ``func.strftime`` 在 SQL 层按 **UTC** 分桶（避免应用层拉全量行；
         前端用 ``toLocaleDateString`` 渲染本地日标签，UTC vs 本地最多 ±1 天偏差，
@@ -438,34 +399,26 @@ class UsageQueryMixin:
             ``[{bucket, token_input_other, token_input_cached, token_output, count}, ...]``，
             按 bucket 升序。失败返回空列表（不抛异常）。
         """
-        from astrbot.core.db.po import ProviderStat
         from sqlmodel import func, select
 
         try:
-            db = self.context.get_db()
-            bucket_col = (
-                func.strftime("%Y-%m-%d %H:00", ProviderStat.created_at)
-                if bucket == "hour"
-                else func.strftime("%Y-%m-%d", ProviderStat.created_at)
-            )
-            stmt = select(  # type: ignore[call-overload]
-                bucket_col,
-                func.sum(ProviderStat.token_input_other),
-                func.sum(ProviderStat.token_input_cached),
-                func.sum(ProviderStat.token_output),
-                func.count(),
-            ).group_by(bucket_col)
-            if umo:
-                stmt = stmt.where(ProviderStat.umo == umo)
-            if provider:
-                stmt = stmt.where(ProviderStat.provider_id == provider)
-            if model:
-                stmt = stmt.where(ProviderStat.provider_model == model)
-            if start:
-                stmt = stmt.where(ProviderStat.created_at >= start)
-            if end:
-                stmt = stmt.where(ProviderStat.created_at <= end)
-            async with db.get_db() as session:
+            async with self.context.get_db().get_db() as session:
+                source = await usage_rows(
+                    session, umo=umo, provider=provider, model=model, start=start, end=end
+                )
+                cols = source.c
+                bucket_col = (
+                    func.strftime("%Y-%m-%d %H:00", cols.created_at)
+                    if bucket == "hour"
+                    else func.strftime("%Y-%m-%d", cols.created_at)
+                )
+                stmt = select(  # type: ignore[call-overload]
+                    bucket_col,
+                    func.sum(cols.token_input_other),
+                    func.sum(cols.token_input_cached),
+                    func.sum(cols.token_output),
+                    func.count(),
+                ).group_by(bucket_col)
                 result = await session.execute(stmt)
                 rows = result.all()
             out: list[dict[str, Any]] = []
@@ -506,40 +459,32 @@ class UsageQueryMixin:
             ``[{bucket, provider_id, provider_model, token_input_other,
             token_input_cached, token_output, count}, ...]``。失败返回空列表。
         """
-        from astrbot.core.db.po import ProviderStat
         from sqlmodel import func, select
 
         try:
-            db = self.context.get_db()
-            bucket_col = (
-                func.strftime("%Y-%m-%d %H:00", ProviderStat.created_at)
-                if bucket == "hour"
-                else func.strftime("%Y-%m-%d", ProviderStat.created_at)
-            )
-            stmt = select(  # type: ignore[call-overload]
-                bucket_col,
-                ProviderStat.provider_id,
-                ProviderStat.provider_model,
-                func.sum(ProviderStat.token_input_other),
-                func.sum(ProviderStat.token_input_cached),
-                func.sum(ProviderStat.token_output),
-                func.count(),
-            ).group_by(
-                bucket_col,
-                ProviderStat.provider_id,
-                ProviderStat.provider_model,
-            )
-            if umo:
-                stmt = stmt.where(ProviderStat.umo == umo)
-            if provider:
-                stmt = stmt.where(ProviderStat.provider_id == provider)
-            if model:
-                stmt = stmt.where(ProviderStat.provider_model == model)
-            if start:
-                stmt = stmt.where(ProviderStat.created_at >= start)
-            if end:
-                stmt = stmt.where(ProviderStat.created_at <= end)
-            async with db.get_db() as session:
+            async with self.context.get_db().get_db() as session:
+                source = await usage_rows(
+                    session, umo=umo, provider=provider, model=model, start=start, end=end
+                )
+                cols = source.c
+                bucket_col = (
+                    func.strftime("%Y-%m-%d %H:00", cols.created_at)
+                    if bucket == "hour"
+                    else func.strftime("%Y-%m-%d", cols.created_at)
+                )
+                stmt = select(  # type: ignore[call-overload]
+                    bucket_col,
+                    cols.provider_id,
+                    cols.provider_model,
+                    func.sum(cols.token_input_other),
+                    func.sum(cols.token_input_cached),
+                    func.sum(cols.token_output),
+                    func.count(),
+                ).group_by(
+                    bucket_col,
+                    cols.provider_id,
+                    cols.provider_model,
+                )
                 result = await session.execute(stmt)
                 rows = result.all()
             out: list[dict[str, Any]] = []
@@ -599,50 +544,42 @@ class UsageQueryMixin:
                 bucket=bucket,
             )
 
-        from astrbot.core.db.po import ProviderStat
         from sqlalchemy import case
         from sqlmodel import func, select
 
         try:
-            db = self.context.get_db()
-            display_bucket = (
-                func.strftime("%Y-%m-%d %H:00", ProviderStat.created_at)
-                if bucket == "hour"
-                else func.strftime("%Y-%m-%d", ProviderStat.created_at)
-            )
-            pricing_bucket = case(
-                (
-                    ProviderStat.provider_id.in_(sorted(scheduled)),
-                    func.strftime("%Y-%m-%d %H:%M", ProviderStat.created_at),
-                ),
-                else_=display_bucket,
-            )
-            stmt = select(  # type: ignore[call-overload]
-                display_bucket,
-                pricing_bucket,
-                ProviderStat.provider_id,
-                ProviderStat.provider_model,
-                func.sum(ProviderStat.token_input_other),
-                func.sum(ProviderStat.token_input_cached),
-                func.sum(ProviderStat.token_output),
-                func.count(),
-            ).group_by(
-                display_bucket,
-                pricing_bucket,
-                ProviderStat.provider_id,
-                ProviderStat.provider_model,
-            )
-            if umo:
-                stmt = stmt.where(ProviderStat.umo == umo)
-            if provider:
-                stmt = stmt.where(ProviderStat.provider_id == provider)
-            if model:
-                stmt = stmt.where(ProviderStat.provider_model == model)
-            if start:
-                stmt = stmt.where(ProviderStat.created_at >= start)
-            if end:
-                stmt = stmt.where(ProviderStat.created_at <= end)
-            async with db.get_db() as session:
+            async with self.context.get_db().get_db() as session:
+                source = await usage_rows(
+                    session, umo=umo, provider=provider, model=model, start=start, end=end
+                )
+                cols = source.c
+                display_bucket = (
+                    func.strftime("%Y-%m-%d %H:00", cols.created_at)
+                    if bucket == "hour"
+                    else func.strftime("%Y-%m-%d", cols.created_at)
+                )
+                pricing_bucket = case(
+                    (
+                        cols.provider_id.in_(sorted(scheduled)),
+                        func.strftime("%Y-%m-%d %H:%M", cols.created_at),
+                    ),
+                    else_=display_bucket,
+                )
+                stmt = select(  # type: ignore[call-overload]
+                    display_bucket,
+                    pricing_bucket,
+                    cols.provider_id,
+                    cols.provider_model,
+                    func.sum(cols.token_input_other),
+                    func.sum(cols.token_input_cached),
+                    func.sum(cols.token_output),
+                    func.count(),
+                ).group_by(
+                    display_bucket,
+                    pricing_bucket,
+                    cols.provider_id,
+                    cols.provider_model,
+                )
                 rows = (await session.execute(stmt)).all()
             out: list[dict[str, Any]] = []
             for row in rows:
@@ -711,28 +648,21 @@ class UsageQueryMixin:
         if not nonlinear:
             return rows
 
-        from astrbot.core.db.po import ProviderStat
         from sqlalchemy import tuple_
         from sqlmodel import func, select
 
-        stmt = select(ProviderStat).where(
-            tuple_(
-                func.coalesce(ProviderStat.provider_id, ""),
-                func.coalesce(ProviderStat.provider_model, ""),
-            ).in_(sorted(nonlinear))
-        )
-        if umo:
-            stmt = stmt.where(ProviderStat.umo == umo)
-        if provider:
-            stmt = stmt.where(ProviderStat.provider_id == provider)
-        if model:
-            stmt = stmt.where(ProviderStat.provider_model == model)
-        if start:
-            stmt = stmt.where(ProviderStat.created_at >= start)
-        if end:
-            stmt = stmt.where(ProviderStat.created_at <= end)
         async with self.context.get_db().get_db() as session:
-            details = (await session.execute(stmt)).scalars().all()
+            source = await usage_rows(
+                session, umo=umo, provider=provider, model=model, start=start, end=end
+            )
+            cols = source.c
+            stmt = select(source).where(
+                tuple_(
+                    func.coalesce(cols.provider_id, ""),
+                    func.coalesce(cols.provider_model, ""),
+                ).in_(sorted(nonlinear))
+            )
+            details = (await session.execute(stmt)).all()
         out = [
             row
             for row in rows
