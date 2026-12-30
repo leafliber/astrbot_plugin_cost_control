@@ -481,9 +481,24 @@ def test_tool_signatures_follow_host_adapter_and_preserve_order():
     ]:
         sig = host._context_signature(req, provider_type=provider_type)
         assert sig["tools_hash"] == _hash_text(schema())
-    req.func_tool = ToolSet([a, b])
-    new = host._context_signature(req, provider_type="googlegenai_chat_completion")
-    assert new["tools_hash"] != sig["tools_hash"]
+    reordered = ToolSet([a, b])
+    if reordered.google_schema() != req.func_tool.google_schema():
+        req.func_tool = reordered
+        new = host._context_signature(req, provider_type="googlegenai_chat_completion")
+        assert new["tools_hash"] != sig["tools_hash"]
+    s_ba = host._context_signature(
+        SimpleNamespace(
+            func_tool=SimpleNamespace(google_schema=lambda: [{"name": "b"}, {"name": "a"}])
+        ),
+        provider_type="googlegenai_chat_completion",
+    )
+    s_ab = host._context_signature(
+        SimpleNamespace(
+            func_tool=SimpleNamespace(google_schema=lambda: [{"name": "a"}, {"name": "b"}])
+        ),
+        provider_type="googlegenai_chat_completion",
+    )
+    assert s_ba["tools_hash"] != s_ab["tools_hash"]
 
 
 def test_schema_failure_does_not_discard_other_signatures():

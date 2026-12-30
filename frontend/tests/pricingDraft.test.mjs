@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
 const { outputFiles } = await build({
-  entryPoints: [new URL("../src/components/ProviderPricingCard.tsx", import.meta.url).pathname],
+  entryPoints: [fileURLToPath(new URL("../src/components/ProviderPricingCard.tsx", import.meta.url))],
   bundle: true, write: false, format: "esm", jsx: "automatic",
   define: { "import.meta.env.DEV": "false" },
   plugins: [{ name: "shared-react", setup(build) {

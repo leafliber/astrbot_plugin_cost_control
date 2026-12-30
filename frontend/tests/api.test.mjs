@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
 const { outputFiles } = await build({
-  entryPoints: [new URL("../src/lib/api.ts", import.meta.url).pathname],
+  entryPoints: [fileURLToPath(new URL("../src/lib/api.ts", import.meta.url))],
   bundle: true,
   write: false,
   format: "esm",

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import React, { act } from "react";
 import { JSDOM } from "jsdom";
@@ -10,7 +11,7 @@ globalThis.document = dom.window.document;
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const { createRoot } = await import("react-dom/client");
 const { outputFiles } = await build({
-  entryPoints: [new URL("../src/hooks/useAutoSave.ts", import.meta.url).pathname],
+  entryPoints: [fileURLToPath(new URL("../src/hooks/useAutoSave.ts", import.meta.url))],
   bundle: true, write: false, format: "esm",
   plugins: [{ name: "shared-react", setup(build) {
     build.onResolve({ filter: /^react$/ }, () => ({

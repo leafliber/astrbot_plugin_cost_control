@@ -22,7 +22,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -219,7 +219,7 @@ class SupplementMixin:
             try:
                 end = datetime.now(UTC)
                 # 同一个 event 收到后续输入时，下一次响应只匹配新产生的步骤。
-                event._cost_control_req_started_at = end
+                event._cost_control_req_started_at = end + timedelta(microseconds=1)
                 steps = await chat_steps(self.context.get_db(), umo, cid, start, end)
                 if steps and steps[-1].status == "completed":
                     # 宿主可能丢弃队列中最后一条写入。用量不匹配时不把前一步当成最终响应。
