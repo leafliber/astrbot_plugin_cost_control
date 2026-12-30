@@ -109,10 +109,13 @@ export const api = {
 
   // actions
   postCleanup: () => post<{ deleted: number; message?: string }>("actions/cleanup"),
-  postPurge: (modules: string[]) =>
+  postPurge: (modules: string[], confirmHost = false) =>
     post<{ results: Record<string, number> }>("actions/purge", {
       modules,
       confirm: "PURGE",
+      ...(confirmHost && modules.includes("usage_stats")
+        ? { confirm_host: "ALL_HOST_USAGE" }
+        : {}),
     }),
   postDeleteProviderData: (providerId: string) =>
     mutateConfig(() => post<DeleteProviderDataResult>("actions/delete_provider_data", {

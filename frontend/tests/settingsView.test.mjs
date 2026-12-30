@@ -70,3 +70,58 @@ test("settings hydrates real field paths and saves only fields owned by the page
   assert.equal("exchange_rates" in payload, false);
   container.remove();
 });
+
+test("host history needs a distinct approval which expires when scope changes", async () => {
+  const writes = [];
+  window.AstrBotPluginPage = {
+    apiGet: async () => ({ success: true, data: {} }),
+    apiPost: async (endpoint, body) => {
+      writes.push([endpoint, body]);
+      return { success: true, data: { results: { usage_stats: 0 } } };
+    },
+  };
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  await act(async () => {
+    root.render(React.createElement(SettingsView));
+  });
+  const field = (title) =>
+    [...container.querySelectorAll(".purge-item")]
+      .find((el) => el.textContent.includes(title))
+      .querySelector("input");
+  const button = () =>
+    [...container.querySelectorAll("button")].find((el) =>
+      /确认清空|清空选中/.test(el.textContent),
+    );
+  const click = async (el) =>
+    act(async () => {
+      el.click();
+    });
+  await click(field("原生用量记录"));
+  assert.equal(button().disabled, true);
+  await click(field("我确认"));
+  await click(button());
+  await click(field("原生用量记录"));
+  await click(field("原生用量记录"));
+  assert.equal(button().disabled, true);
+  assert.deepEqual(writes, []);
+  await click(field("我确认"));
+  await click(button());
+  assert.deepEqual(writes, []);
+  await click(button());
+  assert.deepEqual(writes, [
+    [
+      "actions/purge",
+      {
+        modules: ["usage_stats"],
+        confirm: "PURGE",
+        confirm_host: "ALL_HOST_USAGE",
+      },
+    ],
+  ]);
+  await act(async () => {
+    root.unmount();
+  });
+  container.remove();
+});
