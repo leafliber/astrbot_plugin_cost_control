@@ -186,10 +186,14 @@ async def test_pool_config_and_recent_query_indexes(store):
             assert (await conn.execute(text("PRAGMA journal_mode"))).scalar() == "wal"
             assert (await conn.execute(text("PRAGMA synchronous"))).scalar() == 1
             assert (await conn.execute(text("PRAGMA busy_timeout"))).scalar() == 30000
+            assert (await conn.execute(text("PRAGMA temp_store"))).scalar() == 2
+            assert (await conn.execute(text("PRAGMA cache_size"))).scalar() == -8000
+            assert (await conn.execute(text("PRAGMA journal_size_limit"))).scalar() == 16777216
         for table, field in (
             ("cost_supplements", "umo"),
             ("cost_supplements", "provider_id"),
             ("cache_events", "umo"),
+            ("cache_events", "type"),
         ):
             rows = await first.execute(
                 text(
@@ -200,3 +204,35 @@ async def test_pool_config_and_recent_query_indexes(store):
             plan = " ".join(str(row[3]) for row in rows)
             assert f"ix_{table}_{field}_created_at" in plan
             assert "TEMP B-TREE" not in plan
+
+
+async def test_cache_event_type_filter_and_compact_utf8_json(store):
+    from sqlalchemy import text
+
+    await store.save_cache_event(
+        {
+            "umo": "u1",
+            "type": "tools_change",
+            "before": {"label": "工具变更前"},
+            "after": {"label": "工具变更后"},
+        }
+    )
+    await store.save_cache_event(
+        {
+            "umo": "u1",
+            "type": "system_prompt_change",
+            "before": {"label": "提示词前"},
+            "after": {"label": "提示词后"},
+        }
+    )
+
+    tools_only = await store.query_cache_events(event_type="tools_change")
+    assert [row.type for row in tools_only] == ["tools_change"]
+
+    async with store._engine.connect() as conn:
+        raw_before = (
+            await conn.execute(
+                text("SELECT before FROM cache_events WHERE type = 'tools_change' LIMIT 1")
+            )
+        ).scalar()
+    assert raw_before == '{"label":"工具变更前"}'
