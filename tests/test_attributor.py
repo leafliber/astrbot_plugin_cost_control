@@ -1,12 +1,17 @@
 """``AttributorMixin`` 纯函数 + 快照 / 注入差单测。"""
 
+from types import SimpleNamespace
+
 from cost_control.attributor import (
     AUDIO_TOKEN_EST,
     IMAGE_TOKEN_EST,
+    IMAGE_TOKEN_HIGH_EST,
+    IMAGE_TOKEN_LOW_EST,
     AttributorMixin,
     _content_part_tokens,
     _content_tokens,
     _str_tokens,
+    estimate_image_tokens,
     estimate_tokens,
     estimation_note,
     image_token_estimate,
@@ -72,6 +77,61 @@ def test_image_token_estimate_is_consistent_and_configurable():
     assert snap["user"] == snap["extra"] == 512
     assert snap["history"] == m.estimate_tokens(messages) == 1024
     assert "512" in estimation_note(m.cfg)
+
+
+def test_estimate_image_tokens_respects_vlm_detail_for_dicts_and_objects():
+    assert IMAGE_TOKEN_LOW_EST == 85
+    assert IMAGE_TOKEN_HIGH_EST == 765
+    assert estimate_image_tokens({"type": "image_url", "image_url": {"url": "a"}}) == 85
+    assert (
+        estimate_image_tokens(
+            {"type": "image_url", "image_url": {"url": "a", "detail": " low "}}, default=512
+        )
+        == 85
+    )
+    assert (
+        estimate_image_tokens(
+            {"type": "image_url", "image_url": {"url": "a", "detail": "HIGH"}}, default=85
+        )
+        == 765
+    )
+    assert (
+        estimate_image_tokens(
+            {"type": "image_url", "image_url": {"url": "a", "detail": "auto"}}, default=512
+        )
+        == 512
+    )
+    assert estimate_image_tokens(None, default=True) == IMAGE_TOKEN_EST  # type: ignore[arg-type]
+    assert estimate_image_tokens(None, default=0) == IMAGE_TOKEN_EST
+
+    high_obj = SimpleNamespace(type="image_url", image_url=SimpleNamespace(detail="high"))
+    low_obj = SimpleNamespace(type="image_url", image_url={"detail": "low"})
+    auto_obj = SimpleNamespace(type="image_url", detail="auto")
+    assert _content_part_tokens(high_obj, image_token_est=258) == 765
+    assert _content_part_tokens(low_obj, image_token_est=258) == 85
+    assert _content_part_tokens(auto_obj, image_token_est=258) == 258
+
+    m = _mixin()
+    m.cfg = {"attribution": {"image_token_estimate": 258}}
+    req = _FakeReq(
+        prompt="看图",
+        image_urls=["https://example.com/a.png", {"url": "b.png", "detail": "high"}],
+        contexts=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "x"}},
+                    {"type": "image_url", "image_url": {"url": "y", "detail": "low"}},
+                    {"type": "image_url", "image_url": {"url": "z", "detail": "high"}},
+                ],
+            }
+        ],
+        extra=[high_obj, auto_obj],
+    )
+    snap = m.snapshot_context(req)
+    assert snap["user"] == _str_tokens("看图") + 258 + 765
+    assert snap["history"] == m.estimate_tokens(req.contexts) == 258 + 85 + 765
+    assert snap["extra"] == 765 + 258
 
 
 def test_estimate_tokens_messages():

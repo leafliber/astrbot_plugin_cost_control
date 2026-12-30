@@ -36,7 +36,10 @@ from astrbot.api.provider import ProviderRequest
 from .config import CONFIG_DEFAULTS, get_config
 
 # 仅用于上下文占比估算，计费继续使用宿主记录的实际 Token。
-IMAGE_TOKEN_EST = CONFIG_DEFAULTS["attribution"]["image_token_estimate"]
+IMAGE_TOKEN_EST: int = CONFIG_DEFAULTS["attribution"]["image_token_estimate"]
+# OpenAI Vision 显式 detail 档位参考估值（low 固定 85；high 按典型多 tile 估算 765）。
+IMAGE_TOKEN_LOW_EST = 85
+IMAGE_TOKEN_HIGH_EST = 765
 AUDIO_TOKEN_EST = 200
 
 
@@ -55,6 +58,43 @@ def estimation_note(cfg: dict[str, Any] | None) -> str:
         f"token 估算（CJK ≈ 0.6/字、ASCII ≈ 0.25/字、图片当前估值 ≈ {image_token_estimate(cfg)}、"
         f"音频 ≈ {AUDIO_TOKEN_EST}），基于归因样本，仅供组件占比参考。"
     )
+
+
+def estimate_image_tokens(part: Any = None, *, default: int = IMAGE_TOKEN_EST) -> int:
+    """估算单张图片块的 token 消耗（支持 OpenAI ``detail`` 档位感知，纯函数）。
+
+    - 显式 ``detail="low"``：按 ``IMAGE_TOKEN_LOW_EST``（85）估算；
+    - 显式 ``detail="high"``：按 ``IMAGE_TOKEN_HIGH_EST``（765）估算；
+    - 其它（含 ``detail="auto"``、缺省或非 OpenAI 格式）：按 ``default``
+      （默认沿用 ``attribution.image_token_estimate`` 配置值）。
+    """
+    base = (
+        int(default)
+        if isinstance(default, int) and not isinstance(default, bool) and default > 0
+        else IMAGE_TOKEN_EST
+    )
+    detail: Any = None
+    if isinstance(part, dict):
+        img = part.get("image_url")
+        if isinstance(img, dict):
+            detail = img.get("detail")
+        if detail is None:
+            detail = part.get("detail")
+    elif part is not None and not isinstance(part, str):
+        img = getattr(part, "image_url", None)
+        if isinstance(img, dict):
+            detail = img.get("detail")
+        elif img is not None:
+            detail = getattr(img, "detail", None)
+        if detail is None:
+            detail = getattr(part, "detail", None)
+    if isinstance(detail, str):
+        norm = detail.strip().lower()
+        if norm == "low":
+            return IMAGE_TOKEN_LOW_EST
+        if norm == "high":
+            return IMAGE_TOKEN_HIGH_EST
+    return base
 
 
 def _str_tokens(s: str) -> int:
@@ -98,7 +138,7 @@ def _content_tokens(content: Any, *, image_token_est: int = IMAGE_TOKEN_EST) -> 
             elif ptype == "think":
                 total += _str_tokens(str(part.get("think", "")))
             elif ptype == "image_url":
-                total += image_token_est
+                total += estimate_image_tokens(part, default=image_token_est)
             elif ptype in ("input_audio", "audio_url"):
                 total += AUDIO_TOKEN_EST
             else:
@@ -126,7 +166,7 @@ def _content_part_tokens(part: Any, *, image_token_est: int = IMAGE_TOKEN_EST) -
     if ptype == "think":
         return _str_tokens(getattr(part, "think", "") or "")
     if ptype == "image_url":
-        return image_token_est
+        return estimate_image_tokens(part, default=image_token_est)
     if ptype == "audio_url":
         return AUDIO_TOKEN_EST
     return _str_tokens(str(part)[:2000])
@@ -252,7 +292,10 @@ class AttributorMixin:
             history = estimate_tokens(contexts, image_token_est=img_est)
             # user = prompt 文本 + 媒体块（图片 / 音频），均为用户原始发言
             user = _str_tokens(getattr(req, "prompt", "") or "")
-            user += len(getattr(req, "image_urls", None) or []) * img_est
+            user += sum(
+                estimate_image_tokens(img, default=img_est)
+                for img in (getattr(req, "image_urls", None) or [])
+            )
             user += len(getattr(req, "audio_urls", None) or []) * AUDIO_TOKEN_EST
             # extra = 插件注入的额外内容块（所有类型，含非文本）
             extra = 0
