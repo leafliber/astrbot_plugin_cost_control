@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -175,15 +176,21 @@ class StoreMixin:
             pool_size=5,
             max_overflow=10,
             connect_args={"timeout": 30, "check_same_thread": False},
+            json_serializer=lambda obj: json.dumps(
+                obj, ensure_ascii=False, separators=(",", ":"), default=str
+            ),
         )
 
-        # WAL 随数据库持久化，超时和同步级别则必须为池中每个连接设置。
+        # WAL 随数据库持久化，超时、同步级别与缓存设置则必须为池中每个连接配置。
         @event.listens_for(engine.sync_engine, "connect")
         def configure_connection(dbapi_connection: Any, _: Any) -> None:
             cursor = dbapi_connection.cursor()
             try:
                 cursor.execute("PRAGMA busy_timeout=30000")
                 cursor.execute("PRAGMA synchronous=NORMAL")
+                cursor.execute("PRAGMA temp_store=MEMORY")
+                cursor.execute("PRAGMA cache_size=-8000")
+                cursor.execute("PRAGMA journal_size_limit=16777216")
             finally:
                 cursor.close()
 
@@ -215,11 +222,12 @@ class StoreMixin:
                         await conn.execute(
                             text(f'ALTER TABLE cache_events ADD COLUMN "{column}" TEXT')
                         )
-                # 兼容已建表的旧库，避免按会话或提供商查最近记录时额外排序。
+                # 兼容已建表的旧库，避免按会话、提供商或事件类型查最近记录时额外排序。
                 for table, column in (
                     ("cost_supplements", "umo"),
                     ("cost_supplements", "provider_id"),
                     ("cache_events", "umo"),
+                    ("cache_events", "type"),
                 ):
                     await conn.execute(
                         text(
@@ -804,12 +812,15 @@ class StoreMixin:
         self,
         *,
         umo: str | None = None,
+        event_type: str | None = None,
         limit: int = 50,
     ) -> list[CacheEvent]:
         """查询缓存诊断事件（最新优先，失败返回空列表）。"""
         stmt = select(CacheEvent)
         if umo:
             stmt = stmt.where(CacheEvent.umo == umo)
+        if event_type:
+            stmt = stmt.where(CacheEvent.type == event_type)
         order_col = getattr(CacheEvent, "created_at").desc()
         stmt = stmt.order_by(order_col).limit(limit)  # type: ignore[call-overload]
         try:
