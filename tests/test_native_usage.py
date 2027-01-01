@@ -317,3 +317,89 @@ async def test_plugin_cost_preserves_nonlinear_and_scheduled_rates(host):
         "small": 0.00012,
         "big": 0.0012,
     }
+
+
+@requires_chat
+async def test_chat_steps_matches_same_timestamp_boundary_without_double_counting(
+    host, monkeypatch
+):
+    from cost_control import supplement as sup_mod
+
+    class _FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now if tz is not None else fixed_now.replace(tzinfo=None)
+
+    await create_tables(host, po.ChatRequestStat)
+    fixed_now = _FrozenDateTime(2026, 9, 1, 12, 0, 0, tzinfo=UTC)
+    async with host.context.get_db().get_db() as session:
+        session.add(
+            po.ChatRequestStat(
+                created_at=datetime(2026, 9, 1, 12, 0, 0),
+                umo="s",
+                conversation_id="c",
+                plugin_id=None,
+                status="completed",
+                provider_id="main",
+                provider_model="m",
+                token_input_other=120,
+                token_input_cached=30,
+                token_output=40,
+                duration=0.1,
+            )
+        )
+        await session.commit()
+
+    monkeypatch.setattr(sup_mod, "datetime", _FrozenDateTime)
+
+    event = SimpleNamespace(
+        unified_msg_origin="s",
+        agent_session=SimpleNamespace(session_id="c"),
+        _cost_control_conversation_id="c",
+        _cost_control_req_started_at=fixed_now,
+    )
+    resp = SimpleNamespace(usage=SimpleNamespace(input_other=120, input_cached=30, output=40))
+    records = await host.collect_steps(event, resp)
+    assert len(records) == 1
+    assert records[0]["provider_id"] == "main"
+    assert event._cost_control_req_started_at == fixed_now + timedelta(microseconds=1)
+
+    # 下一次同时间戳响应不会重复匹配已完成的上一步
+    from cost_control.native_usage import chat_steps
+
+    next_steps = await chat_steps(
+        host.context.get_db(), "s", "c", event._cost_control_req_started_at, fixed_now
+    )
+    assert next_steps == []
+
+
+@requires_chat
+async def test_flush_error_does_not_abort_chat_steps(host):
+    from cost_control.native_usage import chat_steps
+
+    await create_tables(host, po.ChatRequestStat)
+    now = datetime.now(UTC)
+    async with host.context.get_db().get_db() as session:
+        session.add(
+            po.ChatRequestStat(
+                created_at=now.replace(tzinfo=None),
+                umo="s",
+                conversation_id="c",
+                plugin_id=None,
+                status="completed",
+                provider_id="main",
+                provider_model="m",
+                token_output=10,
+                duration=0.1,
+            )
+        )
+        await session.commit()
+
+    async def broken_flush():
+        raise TimeoutError("writer busy")
+
+    db = host.context.get_db()
+    db.chat_usage_writer = SimpleNamespace(flush=broken_flush)
+    steps = await chat_steps(db, "s", "c", now - timedelta(seconds=1), now)
+    assert len(steps) == 1
+    assert steps[0].provider_id == "main"

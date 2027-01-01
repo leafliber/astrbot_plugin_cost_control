@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { JSDOM } from "jsdom";
 import React, { act } from "react";
@@ -12,7 +13,7 @@ const { createRoot } = await import("react-dom/client");
 const { outputFiles } = await build({
   stdin: {
     contents: 'export * from "./src/views/OverviewView"; export * from "./src/views/RecordsView";',
-    resolveDir: new URL("..", import.meta.url).pathname,
+    resolveDir: fileURLToPath(new URL("..", import.meta.url)),
   },
   bundle: true, write: false, format: "esm", jsx: "automatic",
   define: { "import.meta.env.DEV": "false" },

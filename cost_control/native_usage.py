@@ -103,7 +103,10 @@ async def usage_rows(
 async def _flush(db: Any) -> None:
     flush = getattr(getattr(db, "chat_usage_writer", None), "flush", None)
     if callable(flush):
-        await asyncio.wait_for(flush(), timeout=0.5)
+        try:
+            await asyncio.wait_for(flush(), timeout=0.5)
+        except Exception:
+            pass
 
 
 async def delete_native_usage(context: Any, *, provider_id: str | None) -> int:
@@ -146,7 +149,7 @@ async def chat_steps(
                 stat.conversation_id == conversation_id,
                 stat.plugin_id.is_(None),
                 stat.created_at >= _utc(start),
-                stat.created_at < _utc(end),
+                stat.created_at <= _utc(end),
                 _has_usage(stat),
             )
             .order_by(stat.created_at, stat.id)
