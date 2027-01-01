@@ -229,6 +229,7 @@ export function SettingsView({
   const [syncMsg, setSyncMsg] = useState("");
   const [ratesOpen, setRatesOpen] = useState(false);
   const [purgeModules, setPurgeModules] = useState<Set<string>>(new Set());
+  const [confirmHost, setConfirmHost] = useState(false);
   const [purging, setPurging] = useState(false);
   const [purgeMsg, setPurgeMsg] = useState("");
   // 两段式确认：首次点击武装，4 秒内再次点击执行
@@ -390,6 +391,10 @@ export function SettingsView({
     .sort((a, b) => a[0].localeCompare(b[0]));
 
   const togglePurgeModule = (key: string) => {
+    if (purgeArmTimer.current) clearTimeout(purgeArmTimer.current);
+    setPurgeArmed(false);
+    setConfirmHost(false);
+    setPurgeMsg("");
     setPurgeModules((prev) => {
       const next = new Set(prev);
       if (next.has(key)) next.delete(key);
@@ -399,7 +404,9 @@ export function SettingsView({
   };
 
   const doPurge = async () => {
-    if (purgeModules.size === 0) return;
+    if (purging || purgeModules.size === 0 || (purgeModules.has("usage_stats") && !confirmHost)) {
+      return;
+    }
     // 两段式确认：首次点击武装，4 秒内再次点击执行（替代 confirm，兼容嵌入式 webview）
     if (!purgeArmed) {
       setPurgeArmed(true);
@@ -412,11 +419,13 @@ export function SettingsView({
       return;
     }
     if (purgeArmTimer.current) clearTimeout(purgeArmTimer.current);
+    const hostApproved = confirmHost;
     setPurgeArmed(false);
     setPurging(true);
+    setConfirmHost(false);
     setPurgeMsg("正在清空…");
     try {
-      const r = await api.postPurge(Array.from(purgeModules));
+      const r = await api.postPurge(Array.from(purgeModules), hostApproved);
       const parts = Object.entries(r.results).map(
         ([k, n]) =>
           `${PURGE_OPTIONS.find((o) => o.key === k)?.label || k}: ${n} 条`,
@@ -589,11 +598,29 @@ export function SettingsView({
 
         <div className="data-mgmt-section">
           <div className="data-mgmt-label">按模块清空（不可恢复）</div>
+          {purgeModules.has("usage_stats") && (
+            <label className="purge-item">
+              <input
+                type="checkbox"
+                checked={confirmHost}
+                disabled={purging}
+                onChange={(e) => {
+                  setConfirmHost(e.target.checked);
+                  setPurgeArmed(false);
+                  setPurgeMsg("");
+                }}
+              />
+              <span className="purge-item-text">
+                我确认清空所有会话和插件的原生用量历史。主程序统计也会消失，清空后无法撤销。
+              </span>
+            </label>
+          )}
           <div className="purge-list">
             {PURGE_OPTIONS.map((opt) => (
               <label key={opt.key} className="purge-item">
                 <input
                   type="checkbox"
+                  disabled={purging}
                   checked={purgeModules.has(opt.key)}
                   onChange={() => togglePurgeModule(opt.key)}
                 />
@@ -607,7 +634,11 @@ export function SettingsView({
           <div className="row" style={{ marginTop: 8 }}>
             <Button
               onClick={doPurge}
-              disabled={purgeModules.size === 0 || purging}
+              disabled={
+                purgeModules.size === 0 ||
+                purging ||
+                (purgeModules.has("usage_stats") && !confirmHost)
+              }
               variant="danger"
             >
               {purging

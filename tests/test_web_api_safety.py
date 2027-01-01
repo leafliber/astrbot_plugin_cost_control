@@ -85,6 +85,20 @@ async def test_purge_deduplicates_modules_and_blocks_overlapping_requests():
     host.purge_module.assert_awaited_once_with("supplements")
 
 
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_purge_host_usage_requires_independent_confirmation(confirmed):
+    host = WebApiMixin()
+    host.purge_module = AsyncMock(return_value=0)
+    payload = {"modules": ["supplements", "usage_stats"], "confirm": "PURGE"}
+    if confirmed:
+        payload["confirm_host"] = "ALL_HOST_USAGE"
+    app = Quart(__name__)
+    async with app.test_request_context("/", method="POST", json=payload):
+        result = await host.api_action_purge()
+    assert result["success"] is confirmed
+    assert host.purge_module.await_count == (2 if confirmed else 0)
+
+
 async def test_rate_sync_disk_failure_does_not_apply_or_report_success(tmp_path, monkeypatch):
     from cost_control import exchange_rates, web_api
 

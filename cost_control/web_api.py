@@ -2337,6 +2337,8 @@ class WebApiMixin:
             return self._err("modules 必须是非空数组")
         if any(not isinstance(m, str) or m not in valid for m in modules):
             return self._err("modules 包含不支持的清空模块")
+        if "usage_stats" in modules and body.get("confirm_host") != "ALL_HOST_USAGE":
+            return self._err("清空影响所有插件和会话的原生统计，请单独确认")
         now_ts = time.monotonic()
         last_ts = getattr(self, "_purge_last_ts", None)
         if getattr(self, "_purge_in_progress", False) or (
