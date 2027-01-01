@@ -32,8 +32,8 @@ from .pricing_clusters import normalize_pricing_multipliers
 CONFIG_DEFAULTS: dict[str, Any] = {
     "enabled": True,
     "platforms": [],
-    # 主货币代码（同时也是显示符号），默认美元。
-    "currency_symbol": "$",
+    # 存储主货币代码，展示时再转换为符号。旧配置中的美元符号仍可读取。
+    "currency_symbol": "USD",
     # 各货币对 USD 汇率（1 USD = rate 单位货币X）。首次取内置静态表，
     # 用户可在设置页「立即同步」刷新。空对象时回退 DEFAULT_RATES。
     "exchange_rates": dict(DEFAULT_RATES),

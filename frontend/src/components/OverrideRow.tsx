@@ -204,7 +204,6 @@ export function OverrideRow({
               ratio={row.current?.cost?.ratio || 0}
               exceeded={!!row.current?.cost?.exceeded}
               fmt={fmtCost}
-              prefix={currencyToSymbol(getCurrencyCode())}
             />
           )}
         </div>
@@ -256,7 +255,6 @@ function StatLine({
   ratio,
   exceeded,
   fmt,
-  prefix = "",
 }: {
   label: string;
   used: number;
@@ -264,7 +262,6 @@ function StatLine({
   ratio: number;
   exceeded: boolean;
   fmt: (n: number) => string;
-  prefix?: string;
 }) {
   const pct = Math.min(100, Math.max(0, ratio || 0));
   const cls = exceeded ? "bad" : pct >= 80 ? "warn" : "";
@@ -274,9 +271,7 @@ function StatLine({
       <i className="ov-bar" style={{ backgroundSize: `${pct}% 100%` }} />
       <span className="ov-pct">{pct}%</span>
       <span className="muted small">
-        {prefix}
-        {fmt(used)} / {prefix}
-        {fmt(limit)}
+        {fmt(used)} / {fmt(limit)}
       </span>
     </span>
   );

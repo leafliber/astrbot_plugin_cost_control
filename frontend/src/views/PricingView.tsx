@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { useApi } from "../hooks/useApi";
 import { useAutoSave } from "../hooks/useAutoSave";
-import { fmtNum } from "../lib/format";
+import { currencyToSymbol, fmtNum, getCurrencyCode } from "../lib/format";
 import type {
   CandidateBrief,
   DeletedProviderInfo,
@@ -698,7 +698,8 @@ export function PricingView({ refreshNonce }: { refreshNonce: number }) {
         <Panel className="alert-panel">
           <h2>未定价告警（{unpricedByProvider.length} 个 Provider）</h2>
           <div className="alert-body">
-            以下 Provider 有用量但无定价匹配，成本被计为 <strong>$0</strong>。
+            以下 Provider 有用量但无定价匹配，成本被计为{" "}
+            <strong>{currencyToSymbol(data?.currency_symbol || getCurrencyCode())}0</strong>。
             点击行可快速跳转到对应 Provider 定价卡片。
           </div>
           <div className="unpriced-groups">

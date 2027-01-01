@@ -22,7 +22,7 @@ export const CURRENCY_OPTIONS = Object.keys(CURRENCY_SYMBOLS);
 // Legacy configs store symbols; dropdowns and draft defaults require ISO codes.
 export function currencyToCode(value?: string | null): string {
   const raw = String(value || "").trim().toUpperCase();
-  if (!raw) return "USD";
+  if (!raw || raw === "＄") return "USD";
   if (raw in CURRENCY_SYMBOLS) return raw;
   return Object.entries(CURRENCY_SYMBOLS).find(([, symbol]) => symbol === raw)?.[0] ?? raw;
 }
