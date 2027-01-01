@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { useApi } from "../hooks/useApi";
 import { useAutoSave } from "../hooks/useAutoSave";
-import { fmtNum, CURRENCY_OPTIONS, currencyToCode, currencyToSymbol } from "../lib/format";
+import { fmtNum, CURRENCY_OPTIONS, currencyToCode, currencyToSymbol, getCurrencyCode } from "../lib/format";
 import { Panel } from "../components/Panel";
 import { Button } from "../components/Button";
 import { SaveToast } from "../components/SaveToast";
@@ -219,7 +219,7 @@ function valOf(cfg: Record<string, unknown>, sec: string, k: string): unknown {
 export function SettingsView({
   onCurrencyChanged,
 }: {
-  onCurrencyChanged?: () => void;
+  onCurrencyChanged?: (code: string) => void;
 }) {
   const res = useApi(() => api.getConfig(), []);
   const [edit, setEdit] = useState<Record<string, unknown>>({});
@@ -309,10 +309,9 @@ export function SettingsView({
     async (p) => {
       await api.postSaveConfig(p);
       // 主货币变更：通知父组件刷新全局货币代码与其它页面数据
-      const oldCur = (res.data as Record<string, unknown> | null)?.currency_symbol;
       const newCur = p.currency_symbol;
-      if (newCur !== oldCur && onCurrencyChanged) {
-        onCurrencyChanged();
+      if (typeof newCur === "string" && currencyToCode(newCur) !== getCurrencyCode()) {
+        onCurrencyChanged?.(newCur);
       }
     },
     { enabled: ready },

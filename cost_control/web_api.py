@@ -440,7 +440,7 @@ class WebApiMixin:
     def _supplement_to_dict(
         s: Any,
         pricing: dict[str, Any] | None = None,
-        main_cur: str = "$",
+        main_cur: str = "USD",
         rates: dict[str, float] | None = None,
     ) -> dict[str, Any]:
         """把 ``CostSupplement`` 行序列化为 JSON 友好 dict。
@@ -600,6 +600,10 @@ class WebApiMixin:
         （cache|pricing|budgets），用于点击跳转。任一子检查异常降级跳过，绝不
         阻断其它告警。
         """
+        from .exchange_rates import convert, currency_to_symbol, get_main_currency, get_rates
+
+        cfg = getattr(self, "cfg", None)
+        main_cur = get_main_currency(cfg)
         alerts: list[dict[str, Any]] = []
         window = self._param("window", "daily") or "daily"
 
@@ -612,7 +616,7 @@ class WebApiMixin:
 
             now = datetime.now(UTC)
             tz = resolve_tz(self.context)
-            refresh = str(get_config(getattr(self, "cfg", None), "refresh_time", "00:00"))
+            refresh = str(get_config(cfg, "refresh_time", "00:00"))
             start = report_window_start(window, now, tz, refresh)
             sups = await self.query_supplements(start=start, limit=5000)
             rates: list[float] = []
@@ -666,6 +670,7 @@ class WebApiMixin:
                         + int(r.get("token_output", 0) or 0)
                     )
             if unpriced_count > 0:
+                symbol = currency_to_symbol(main_cur)
                 alerts.append(
                     {
                         "level": "warn",
@@ -673,7 +678,7 @@ class WebApiMixin:
                         "title": "存在未定价模型",
                         "detail": (
                             f"检测到 {unpriced_count} 个模型未配置定价"
-                            f"（涉及 {unpriced_tokens} token 用量），其成本被计为 $0，"
+                            f"（涉及 {unpriced_tokens} token 用量），其成本被计为 {symbol}0，"
                             "导致成本统计偏低。请前往定价页为对应 provider 设置单价。"
                         ),
                         "tab": "pricing",
@@ -686,7 +691,6 @@ class WebApiMixin:
         try:
             from .budget import _DIM_ORDER, day_window_start, month_window_start, total_tokens
 
-            cfg = getattr(self, "cfg", None)
             limits = self.get_budgets()
             limits_cost = self.get_budgets_cost()
             now = datetime.now(UTC)
@@ -697,25 +701,23 @@ class WebApiMixin:
             day_total = total_tokens(await self.query_usage(start=d_start))
             month_total = total_tokens(await self.query_usage(start=m_start))
 
+            fx_rates = get_rates(cfg)
             has_cost = any(float(limits_cost.get(d, 0) or 0) > 0 for d in _DIM_ORDER)
             if has_cost:
                 from .cost import compute_cost_grouped_in_main
-                from .exchange_rates import get_main_currency, get_rates
 
-                _main_cur = get_main_currency(cfg)
-                _rates = get_rates(cfg)
                 pricing = self.get_pricing()
                 day_cost = compute_cost_grouped_in_main(
                     await self.query_usage_cost_rows(pricing, start=d_start),
                     pricing,
-                    _main_cur,
-                    _rates,
+                    main_cur,
+                    fx_rates,
                 )
                 month_cost = compute_cost_grouped_in_main(
                     await self.query_usage_cost_rows(pricing, start=m_start),
                     pricing,
-                    _main_cur,
-                    _rates,
+                    main_cur,
+                    fx_rates,
                 )
             else:
                 day_cost = month_cost = 0.0
@@ -726,22 +728,18 @@ class WebApiMixin:
 
             # 将各维度 cost 限额换算到主货币（budgets_cost_currency 可能设了独立货币）
             from .config import get_budgets_cost_currency
-            from .exchange_rates import convert as _conv_alert
-            from .exchange_rates import get_main_currency, get_rates
 
-            _alert_bcc = get_budgets_cost_currency(cfg)
-            _alert_main = get_main_currency(cfg)
-            _alert_rates = get_rates(cfg)
+            limit_currencies = get_budgets_cost_currency(cfg)
 
             exceeded_dims: list[str] = []
             near_dims: list[str] = []
             for d in _DIM_ORDER:
                 lt = float(limits.get(d, 0) or 0)
                 lc_raw = float(limits_cost.get(d, 0) or 0)
-                d_cur = str(_alert_bcc.get(d, "") or "") or _alert_main
+                d_cur = limit_currencies.get(d) or main_cur
                 lc = (
-                    round(_conv_alert(lc_raw, d_cur, _alert_main, _alert_rates), 6)
-                    if lc_raw > 0 and d_cur != _alert_main
+                    round(convert(lc_raw, d_cur, main_cur, fx_rates), 6)
+                    if lc_raw > 0 and d_cur != main_cur
                     else lc_raw
                 )
                 for metric, limit, used in (

@@ -12,7 +12,7 @@ import { AttributionView } from "./views/AttributionView";
 import { PricingView } from "./views/PricingView";
 import { SettingsView } from "./views/SettingsView";
 import { api } from "./lib/api";
-import { setCurrencyCode } from "./lib/format";
+import { getCurrencyCode, setCurrencyCode } from "./lib/format";
 import type { Window } from "./lib/types";
 
 const TABS = [
@@ -35,34 +35,32 @@ export function App() {
   const [tab, setTab] = useState<TabKey>("overview");
   const [win, setWin] = useState<Window>("weekly");
   const [refreshNonce, setRefreshNonce] = useState(0);
+  // 配置可能晚于报表返回。同步格式化模块后，让已经显示的金额重新渲染。
+  const [, setDisplayedCurrency] = useState(getCurrencyCode);
+  const applyCurrency = useCallback((code: string) => {
+    setCurrencyCode(code);
+    setDisplayedCurrency(getCurrencyCode());
+  }, []);
 
-  // 挂载后拉取 config，注入主货币代码到 format 模块（全局 fmtCost 用）。
-  // 依赖 refreshNonce：每次刷新（含主货币切换）都重新拉取，确保货币代码同步。
   useEffect(() => {
     if (!ready) return;
+    let cancelled = false;
     api
       .getConfig()
       .then((cfg) => {
-        const cur = (cfg as Record<string, unknown>)?.currency_symbol;
-        if (typeof cur === "string" && cur) setCurrencyCode(cur);
+        const cur = cfg?.currency_symbol;
+        if (!cancelled && typeof cur === "string" && cur) applyCurrency(cur);
       })
       .catch(() => {});
-  }, [ready, refreshNonce]);
+    return () => { cancelled = true; };
+  }, [ready, refreshNonce, applyCurrency]);
 
   const refresh = () => setRefreshNonce((n) => n + 1);
 
-  // 主货币切换回调：先重新拉取 config 更新货币代码，再刷新所有页面数据，
-  // 确保其他页面重新渲染时 fmtCost 已使用新的货币符号。
-  const handleCurrencyChanged = useCallback(async () => {
-    try {
-      const cfg = await api.getConfig();
-      const cur = (cfg as Record<string, unknown>)?.currency_symbol;
-      if (typeof cur === "string" && cur) setCurrencyCode(cur);
-    } catch {
-      /* 忽略，下方 refresh 仍会通过 effect 重试 */
-    }
+  const handleCurrencyChanged = useCallback((code: string) => {
+    applyCurrency(code);
     setRefreshNonce((n) => n + 1);
-  }, []);
+  }, [applyCurrency]);
   const bridgeInfo = ctx
     ? `${ctx.displayName || "插件"} · ${ctx.locale || ""}`
     : "";

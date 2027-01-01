@@ -1164,7 +1164,7 @@ class CostMixin:
         return result
 
     def get_main_currency(self) -> str:
-        """返回当前主货币代码（默认 ``"$"``）。"""
+        """返回当前主货币代码（默认 ``"USD"``）。"""
         from .config import get_currency_symbol
 
         return get_currency_symbol(getattr(self, "cfg", None))

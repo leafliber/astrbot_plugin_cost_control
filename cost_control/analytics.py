@@ -149,7 +149,7 @@ def build_plugin_leaderboard_rows(rows: list[dict[str, Any]]) -> list[dict[str, 
 def _aggregate_supplements(
     sups: list[Any],
     pricing: dict[str, Any] | None = None,
-    main_cur: str = "$",
+    main_cur: str = "USD",
     rates: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """从补充记录列表聚合缓存命中率与归因注入（纯函数）。

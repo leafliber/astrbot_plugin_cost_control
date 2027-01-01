@@ -1,5 +1,5 @@
 import { ProgressBar } from "./ProgressBar";
-import { CURRENCY_OPTIONS, currencyToSymbol, fmtCost, fmtNum } from "../lib/format";
+import { CURRENCY_OPTIONS, currencyToSymbol, fmtCost, fmtNum, getCurrencyCode } from "../lib/format";
 import type { BudgetDimension } from "../lib/types";
 
 export interface DimMeta {
@@ -40,7 +40,7 @@ export function GlobalDefaultsPanel({
         <tr>
           <th style={{ minWidth: 120 }}>维度</th>
           <th style={{ width: "42%" }}>Token（限额 / 消耗）</th>
-          <th style={{ width: "42%" }}>花费 $（限额 / 消耗）</th>
+          <th style={{ width: "42%" }}>花费（限额 / 消耗）</th>
         </tr>
       </thead>
       <tbody>
@@ -79,7 +79,7 @@ export function GlobalDefaultsPanel({
               <td>
                 <div className="budget-cell">
                   <span className="muted small">
-                    {currencyToSymbol(budgetsCostCurrency[d.key] || "")}
+                    {currencyToSymbol(budgetsCostCurrency[d.key] || getCurrencyCode())}
                   </span>
                   <input
                     type="number"

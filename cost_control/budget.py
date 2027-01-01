@@ -362,7 +362,7 @@ class BudgetMixin:
         provider_id: str | None,
         d_start: datetime,
         pricing: dict[str, Any],
-        main_cur: str = "$",
+        main_cur: str = "USD",
         rates: dict[str, float] | None = None,
     ) -> float:
         """按 override target 聚合当前周期的 ``metric`` 用量（token 数 / 主货币花费）。
